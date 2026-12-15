@@ -5,14 +5,18 @@
 #include <algorithm>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <new>
 #include <utility>
 #include <vector>
+
+struct llama_device_snapshot;
 
 // H2O 的注意力 KV 与循环状态必须在同一位置恢复。每个 slot 独占，
 // 在调度线程同步读写，不向其他上下文暴露序列化状态。
 struct server_decision_cache {
     static constexpr int32_t max_tokens = 8192;
+    static constexpr int32_t min_single_tokens = 1024;
     static constexpr size_t max_heads = 4;
     static constexpr size_t max_bytes = 320u * 1024 * 1024;
     using cuts = std::vector<int32_t>;
@@ -21,9 +25,35 @@ struct server_decision_cache {
         llama_tokens tokens;
         cuts ends;
         common_state_data data;
+        std::shared_ptr<llama_device_snapshot> recurrent;
+        std::shared_ptr<llama_device_snapshot> kv;
+        size_t kv_bytes = 0;
+        size_t host_bytes = 0;
+        bool live_only = false; // 仅引用已有循环检查点，不拥有 K/V
     };
 
     std::list<head> heads; // 最近使用的排在最前
+
+    // 每份循环状态约 50 MiB。为第二、第三份原有主检查点让出显存。
+    size_t kv_available(int checkpoints) const {
+        size_t left = size_t(std::max(0, 3 - checkpoints)) * 48 * 1024 * 1024;
+        for (const auto & h : heads) {
+            left -= std::min(left, h.kv_bytes);
+        }
+        return left;
+    }
+
+    // 正文相同还需确认上次的计算块末相同，才可沿用活跃序列上的 KV。
+    static int32_t live_prefix(const cuts & previous, const cuts & current, int32_t common) {
+        int32_t limit = 0;
+        for (size_t i = 0; i < std::min(previous.size(), current.size()); ++i) {
+            if (previous[i] != current[i] || current[i] > common) {
+                break;
+            }
+            limit = current[i];
+        }
+        return limit;
+    }
 
     // 以原来的检查点为起点。即使 token 相同，[40, 72] 与 [112] 也不能互换。
     static void extend(cuts & ends, int32_t end) {
@@ -45,13 +75,23 @@ struct server_decision_cache {
         return target;
     }
 
-    static int32_t capture(int32_t target, int32_t n, int32_t shared, int32_t displaced = 0) {
-        const int32_t limit = std::min({n - 1, max_tokens, shared > 0 ? shared : max_tokens});
-        if (limit >= target + 512) {
-            return target + (limit - target) / 512 * 512;
+    // 只有原计划会从零算出完全相同的首块，才可直接退回组内的短前缀。
+    static bool can_resume(int32_t anchor, int32_t target, int32_t common, const cuts & previous) {
+        return anchor > 0 && anchor < 512 && anchor == target && common >= anchor &&
+               !previous.empty() && previous.front() == anchor;
+    }
+
+    static bool pin_short(int32_t target, int32_t n, int32_t shared, int32_t displaced) {
+        return shared == 0 && n < min_single_tokens && target > 0 && target < 512 && target < n && displaced > target;
+    }
+
+    static int32_t capture(int32_t target, int32_t n, int32_t shared) {
+        // 单题只有潜在的未来读者。多题已经知道共享范围，仍按原来的完整块末保存。
+        if (shared == 0 && n < min_single_tokens) {
+            return 0;
         }
-        // 单题从更深的检查点退回时，保留已证实发生分叉的短公共前缀。
-        return shared == 0 && target > 0 && target < 512 && target <= limit && displaced > target ? target : 0;
+        const int32_t limit = std::min({n - 1, max_tokens, shared > 0 ? shared : max_tokens});
+        return limit >= target + 512 ? target + (limit - target) / 512 * 512 : 0;
     }
 
     // 长前缀按 LRU 替换。短前缀只能占用空位或另一个短前缀的位置。
@@ -71,11 +111,11 @@ struct server_decision_cache {
     }
 
     // 只接受已完成的原始块末，最后一个 token 始终交给本题读出。
-    auto find(const llama_tokens & input, const cuts & ends, int32_t kept) {
+    auto find(const llama_tokens & input, const cuts & ends, int32_t kept, int32_t live_limit = 0) {
         auto best = heads.end();
         for (auto it = heads.begin(); it != heads.end(); ++it) {
             const int32_t n = (int32_t) it->tokens.size();
-            if (n <= kept || n >= (int32_t) input.size() ||
+            if (n <= kept || n >= (int32_t) input.size() || (it->live_only && n > live_limit) ||
                     it->ends.size() > ends.size() || !std::equal(it->ends.begin(), it->ends.end(), ends.begin()) ||
                     !std::equal(it->tokens.begin(), it->tokens.end(), input.begin())) {
                 continue;
@@ -86,12 +126,46 @@ struct server_decision_cache {
         return best;
     }
 
+    // 短单题发生回退时只借用已经算好的 GDN 状态。长分支被覆盖后必须重新计算。
+    bool pin(const llama_tokens & input, const cuts & ends, int32_t n,
+             const std::shared_ptr<llama_device_snapshot> & state) {
+        if (!state || n <= 0 || n >= 512 || n >= (int32_t) input.size() || ends.size() != 1 || ends.front() != n) {
+            return false;
+        }
+        auto it = find(input, ends, 0, n);
+        if (it != heads.end()) {
+            heads.splice(heads.begin(), heads, it);
+            return true;
+        }
+        return insert(input, ends, n, [&](head & h) {
+            h = {};
+            h.recurrent = state;
+            h.live_only = true;
+            return true;
+        });
+    }
+
     template<class Write>
     bool save(const llama_tokens & input, const cuts & ends, int32_t n, size_t bytes, Write write) {
         if (n <= 0 || n > max_tokens || n >= (int32_t) input.size() || bytes == 0 || bytes > max_bytes ||
                 !std::binary_search(ends.begin(), ends.end(), n)) {
             return false;
         }
+        return insert(input, ends, n, [&](head & h) {
+            if (h.live_only) {
+                h = {};
+            }
+            if (h.data.capacity() < bytes) {
+                common_state_data().swap(h.data);
+            }
+            h.data.resize(bytes);
+            return write(h) == bytes;
+        });
+    }
+
+private:
+    template<class Init>
+    bool insert(const llama_tokens & input, const cuts & ends, int32_t n, Init init) {
         // 先释放或复用最老的缓冲区，整个过程中最多四份大块内存。
         head h;
         if (heads.size() == max_heads) {
@@ -103,15 +177,11 @@ struct server_decision_cache {
             heads.erase(it);
         }
         try {
-            h.tokens.assign(input.begin(), input.begin() + n);
-            h.ends.assign(ends.begin(), std::upper_bound(ends.begin(), ends.end(), n));
-            if (h.data.capacity() < bytes) {
-                common_state_data().swap(h.data);
-            }
-            h.data.resize(bytes);
-            if (write(h.data) != bytes) {
+            if (!init(h)) {
                 return false;
             }
+            h.tokens.assign(input.begin(), input.begin() + n);
+            h.ends.assign(ends.begin(), std::upper_bound(ends.begin(), ends.end(), n));
             heads.push_front(std::move(h));
             return true;
         } catch (const std::bad_alloc &) {

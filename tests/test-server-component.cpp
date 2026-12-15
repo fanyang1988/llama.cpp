@@ -516,12 +516,21 @@ static void test_decision_cache(testing & t) {
     t.assert_equal("short group", 0, cache::capture(40, 3972, 510));
     t.assert_equal("target past budget", 0, cache::capture(8304, 9100, 0));
 
-    t.assert_equal("short rollback", 112, cache::capture(112, 260, 0, 216));
-    t.assert_equal("cold short prompt", 0, cache::capture(112, 260, 0, 0));
-    t.assert_equal("long head first", 624, cache::capture(112, 720, 0, 216));
+    t.assert_equal("no independent short rollback", 0, cache::capture(112, 260, 0));
+    t.assert_true("keep only a previous GDN fork", cache::pin_short(112, 260, 0, 216));
+    t.assert_true("no pin on cold input", !cache::pin_short(112, 260, 0, 0));
+    t.assert_true("no pin for shared group", !cache::pin_short(112, 260, 215, 216));
+    t.assert_true("no pin past single threshold", !cache::pin_short(112, 1024, 0, 216));
+    t.assert_equal("no speculative single", 0, cache::capture(112, 720, 0));
+    t.assert_equal("short shared group", 624, cache::capture(112, 720, 632));
+    t.assert_equal("below single threshold", 0, cache::capture(40, 1023, 0));
+    t.assert_equal("at single threshold", 552, cache::capture(40, 1024, 0));
+    t.assert_equal("above single threshold", 552, cache::capture(40, 1025, 0));
+    t.assert_equal("shared short by one", 0, cache::capture(40, 800, 551));
+    t.assert_equal("shared complete block", 552, cache::capture(40, 800, 552));
     t.assert_equal("below first block", 0, cache::capture(0, 511, 0));
     t.assert_equal("exact first block", 0, cache::capture(0, 512, 0));
-    t.assert_equal("one readout after block", 512, cache::capture(0, 513, 0));
+    t.assert_equal("one readout after shared block", 512, cache::capture(0, 513, 512));
 
     cache::cuts replay = {40, 112};
     cache::extend(replay, 3824);
@@ -531,15 +540,29 @@ static void test_decision_cache(testing & t) {
     t.assert_equal("resume later batch", 3824, cache::next_split(replay, 2160, 3824));
     t.assert_equal("native target", 112, cache::next_split({}, 0, 112));
 
+    t.assert_equal("full live blocks", 1064, cache::live_prefix({40, 552, 1064, 1090}, {40, 552, 1064, 1112}, 1080));
+    t.assert_equal("partial match", 40, cache::live_prefix({40, 552}, {40, 552}, 551));
+    t.assert_equal("different cuts", 0, cache::live_prefix({40, 112}, {112}, 112));
+    t.assert_equal("no previous plan", 0, cache::live_prefix({}, {512}, 512));
+    t.assert_true("group anchor", cache::can_resume(64, 64, 66, {64, 72, 119}));
+    t.assert_true("group token mismatch", !cache::can_resume(64, 64, 63, {64, 72}));
+    t.assert_true("group cut mismatch", !cache::can_resume(64, 64, 64, {40, 64}));
+    t.assert_true("different target", !cache::can_resume(64, 72, 72, {64, 72}));
+    t.assert_true("no prior state", !cache::can_resume(64, 64, 66, {}));
     cache bank;
+    t.assert_true("bounded KV pool", bank.kv_available(1) == 96u*1024*1024);
+    t.assert_true("reserve checkpoint space", bank.kv_available(3) == 0);
     llama_tokens input(8193, 0);
     cache::cuts ends;
     cache::extend(ends, (int32_t) input.size());
-    auto write = [](common_state_data & data) { return data.size(); };
+    auto write = [](cache::head & h) { return h.data.size(); };
     for (int i = 1; i <= 4; ++i) {
         input.front() = i;
         t.assert_true("fill", bank.save(input, ends, 8192, 8, write));
     }
+    bank.heads.front().kv_bytes = 60u*1024*1024;
+    t.assert_true("account live allocations", bank.kv_available(1) == 36u*1024*1024);
+    t.assert_true("no budget underflow", bank.kv_available(2) == 0);
     t.assert_true("protect four long heads", !bank.can_admit(112));
     t.assert_true("reject short replacement", !bank.save(input, {112}, 112, 8, write));
     input.front() = 1;
@@ -567,9 +590,14 @@ static void test_decision_cache(testing & t) {
     input.resize(8192);
     t.assert_true("full prompt needs logits", bank.find(input, ends, 0) == bank.heads.end());
     bank.heads.clear();
+    t.assert_true("no pin without state", !bank.pin(input, {40}, 40, {}));
     t.assert_true("first cut", bank.save(input, {40, 112}, 112, 2, write));
+    bank.heads.front().live_only = true;
+    t.assert_true("inactive prefix has no KV", bank.find(input, {40, 112}, 0, 40) == bank.heads.end());
+    t.assert_true("compatible live prefix", bank.find(input, {40, 112}, 0, 112) != bank.heads.end());
+    bank.heads.front().live_only = false;
     t.assert_true("different numerics", bank.find(input, {112}, 0) == bank.heads.end());
-    t.assert_true("failed write", !bank.save(input, ends, 512, 8, [](common_state_data &) { return size_t(7); }));
+    t.assert_true("failed write", !bank.save(input, ends, 512, 8, [](cache::head &) { return size_t(7); }));
     t.assert_true("partial state invisible", bank.find(input, ends, 0) == bank.heads.end());
     t.assert_true("longer candidate", bank.save(input, {40, 112, 624}, 624, 8, write));
     auto best = bank.find(input, {40, 112, 624}, 0);
@@ -579,7 +607,7 @@ static void test_decision_cache(testing & t) {
     t.assert_true("reuse short slot", bank.save(input, {80}, 80, 8, write));
     t.assert_true("old short gone", bank.find(input, {40, 112}, 0) == bank.heads.end());
     t.assert_true("preserve long ancestor", bank.find(input, {40, 112, 624}, 0) != bank.heads.end());
-    t.assert_true("allocation failure", !bank.save(input, {72}, 72, 8, [](common_state_data &) -> size_t {
+    t.assert_true("allocation failure", !bank.save(input, {72}, 72, 8, [](cache::head &) -> size_t {
         throw std::bad_alloc();
     }));
     t.assert_true("no partial head after allocation failure", bank.find(input, {72}, 0) == bank.heads.end());

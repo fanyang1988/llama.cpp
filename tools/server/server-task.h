@@ -224,6 +224,7 @@ struct server_task {
         bool                     no_batching = false;
 #ifdef NVL_PASCAL_H2O
         int32_t                  prefix_end = 0; // sequential reuse, independent of parent/child scheduling
+        int32_t                  prefix_group = -1; // 同一请求首个任务的编号
 #endif
 
         // if set, the outputs are the pooled embeddings of the sequence, one score per class

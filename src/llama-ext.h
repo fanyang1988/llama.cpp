@@ -18,12 +18,17 @@
 // 检查完整注意力位置及同一末位的 GDN 状态。
 LLAMA_API bool llama_decision_head_valid(llama_context * ctx, llama_seq_id seq, int32_t n);
 
-// Each snapshot owns its own recurrent tensors. Attention KV remains in the slot.
-struct llama_recurrent_snapshot;
+// 循环状态和注意力 KV 可独立保存，只有同一个内存对象能够读回。
+struct llama_device_snapshot;
 LLAMA_API bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
-                                              std::shared_ptr<llama_recurrent_snapshot> & state);
+                                              std::shared_ptr<llama_device_snapshot> & state);
 LLAMA_API bool llama_recurrent_snapshot_restore(llama_context * ctx, llama_seq_id seq,
-                                                 const llama_recurrent_snapshot & state);
+                                                 const llama_device_snapshot & state);
+LLAMA_API size_t llama_device_snapshot_bytes(const llama_device_snapshot & state);
+LLAMA_API bool llama_decision_kv_save(llama_context * ctx, llama_seq_id seq, std::shared_ptr<llama_device_snapshot> & kv,
+                                     size_t budget, uint8_t * dst, size_t capacity, size_t & host_bytes);
+LLAMA_API bool llama_decision_kv_restore(llama_context * ctx, llama_seq_id seq, const llama_device_snapshot * kv,
+                                        const uint8_t * src, size_t bytes);
 #endif
 
 //

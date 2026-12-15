@@ -3976,32 +3976,30 @@ bool llama_decision_head_valid(llama_context * ctx, llama_seq_id seq, int32_t n)
     return true;
 }
 
-struct llama_recurrent_snapshot {
-    llama_context * owner = nullptr;
+struct llama_device_snapshot {
+    llama_memory_i * owner = nullptr;
     llama_seq_id seq = -1;
     std::vector<uint8_t> metadata;
     llama_memory_buffers buffers;
 };
 
-bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
-                                    std::shared_ptr<llama_recurrent_snapshot> & state) {
-    auto * memory = ctx->get_memory();
+static bool save_device_part(llama_memory_i * memory, llama_seq_id seq, llama_state_seq_flags flags,
+                             std::shared_ptr<llama_device_snapshot> & state) {
     if (!memory || (state && !state.unique())) {
         return false;
     }
-    ctx->synchronize();
     try {
-        if (!state || state->owner != ctx || state->seq != seq) {
-            state = std::make_shared<llama_recurrent_snapshot>();
+        if (!state || state->owner != memory || state->seq != seq) {
+            state = std::make_shared<llama_device_snapshot>();
         }
         state->owner = nullptr;
         llama_io_write_dummy size(true);
-        memory->state_write(size, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        memory->state_write(size, seq, flags);
         state->metadata.resize(size.n_bytes());
         {
             // Device copies are submitted when the writer leaves scope.
             llama_io_write_device out(state->metadata.data(), state->metadata.size(), state->buffers);
-            memory->state_write(out, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            memory->state_write(out, seq, flags);
             if (out.n_bytes() != size.n_bytes()) {
                 return false;
             }
@@ -4016,7 +4014,7 @@ bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
             }
         }
         state->seq = seq;
-        state->owner = ctx;
+        state->owner = memory;
         return true;
     } catch (const std::exception & e) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
@@ -4024,16 +4022,85 @@ bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
     }
 }
 
+static bool restore_device_part(llama_memory_i * memory, llama_seq_id seq, llama_state_seq_flags flags,
+                                const llama_device_snapshot & state) {
+    if (!memory || state.owner != memory || state.seq != seq) {
+        return false;
+    }
+    llama_io_read_device in(state.metadata.data(), state.metadata.size(), state.buffers);
+    try {
+        memory->state_read(in, seq, flags);
+        if (in.n_bytes() == state.metadata.size()) {
+            return true;
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+    }
+    in.discard();
+    return false;
+}
+
+bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
+                                    std::shared_ptr<llama_device_snapshot> & state) {
+    ctx->synchronize();
+    return save_device_part(ctx->get_memory(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state);
+}
+
 bool llama_recurrent_snapshot_restore(llama_context * ctx, llama_seq_id seq,
-                                       const llama_recurrent_snapshot & state) {
-    if (state.owner != ctx || state.seq != seq || !ctx->get_memory()) {
+                                       const llama_device_snapshot & state) {
+    ctx->synchronize();
+    return restore_device_part(ctx->get_memory(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state);
+}
+
+size_t llama_device_snapshot_bytes(const llama_device_snapshot & state) {
+    size_t bytes = 0;
+    for (const auto & entry : state.buffers) {
+        bytes += ggml_backend_buffer_get_size(entry.second.buf.get());
+    }
+    return bytes;
+}
+
+// 调用方已同步并校验混合状态。大块 KV 留一份可独立恢复的主机副本。
+bool llama_decision_kv_save(llama_context * ctx, llama_seq_id seq, std::shared_ptr<llama_device_snapshot> & kv,
+                            size_t budget, uint8_t * dst, size_t capacity, size_t & host_bytes) {
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!mem) {
+        return false;
+    }
+    auto * attn = mem->get_mem_attn();
+    host_bytes = 0;
+    llama_io_write_dummy size(false);
+    attn->state_write(size, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
+    if (size.n_bytes() == 0 || size.n_bytes() > capacity) {
+        return false;
+    }
+    if (size.n_bytes() <= budget &&
+            save_device_part(attn, seq, LLAMA_STATE_SEQ_FLAGS_NONE, kv) &&
+            llama_device_snapshot_bytes(*kv) <= budget) {
+        return true;
+    }
+    kv.reset();
+    llama_io_write_host out(dst, capacity);
+    attn->state_write(out, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
+    host_bytes = out.n_bytes();
+    return host_bytes == size.n_bytes();
+}
+
+bool llama_decision_kv_restore(llama_context * ctx, llama_seq_id seq, const llama_device_snapshot * kv,
+                               const uint8_t * src, size_t bytes) {
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!mem) {
         return false;
     }
     ctx->synchronize();
-    llama_io_read_device in(state.metadata.data(), state.metadata.size(), state.buffers);
+    auto * attn = mem->get_mem_attn();
+    if (kv) {
+        return restore_device_part(attn, seq, LLAMA_STATE_SEQ_FLAGS_NONE, *kv);
+    }
+    llama_io_read_host in(src, bytes);
     try {
-        ctx->get_memory()->state_read(in, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        if (in.n_bytes() == state.metadata.size()) {
+        attn->state_read(in, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (in.n_bytes() == bytes) {
             return true;
         }
     } catch (const std::exception & e) {
