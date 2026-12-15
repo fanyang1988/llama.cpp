@@ -2006,3 +2006,22 @@ std::vector<server_task> server_decision_group_tasks(std::vector<server_task> &&
     }
     return groups;
 }
+
+#ifdef NVL_PASCAL_H2O
+int32_t server_decision_prefix(const std::vector<server_task> & tasks) {
+    if (tasks.size() < 2) {
+        return 0;
+    }
+    const auto & first = tasks.front().tokens;
+    size_t common = first.size();
+    for (const auto & task : tasks) {
+        if (task.type != SERVER_TASK_TYPE_DECISION || task.tokens.has_mtmd || task.tokens.size() < 2 ||
+                !task.params.cache_prompt || !task.decision.label_pos.empty() || task.decision.pos_first() >= 0) {
+            return 0;
+        }
+        // Even identical questions need a fresh readout for their own labels.
+        common = std::min({common, first.get_common_prefix(task.tokens), task.tokens.size() - 1});
+    }
+    return int32_t(common);
+}
+#endif

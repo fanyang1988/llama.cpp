@@ -504,6 +504,28 @@ static std::string escaped(const std::string & name) {
     return "<\xC2\xA6" + name + "\xC2\xA6>";
 }
 
+#ifdef NVL_PASCAL_H2O
+static void test_decision_prefix(testing & t) {
+    std::vector<server_task> tasks;
+    auto add = [&](const llama_tokens & tokens) {
+        tasks.emplace_back(SERVER_TASK_TYPE_DECISION);
+        tasks.back().tokens = server_tokens(tokens, false);
+        tasks.back().params.cache_prompt = true;
+    };
+    add({1, 2, 3, 4});
+    t.assert_equal("single question", 0, server_decision_prefix(tasks));
+    add({1, 2, 3, 4});
+    t.assert_equal("duplicate keeps last logit", 3, server_decision_prefix(tasks));
+    add({1, 2, 9});
+    t.assert_equal("shorter common branch", 2, server_decision_prefix(tasks));
+    tasks.back().decision.label_pos.push_back(1);
+    t.assert_equal("multi-position readout", 0, server_decision_prefix(tasks));
+    tasks.back().decision.label_pos.clear();
+    add({5, 2, 3});
+    t.assert_equal("unrelated", 0, server_decision_prefix(tasks));
+}
+#endif
+
 static void test_decision_escape(testing & t) {
     t.test("cases", [](testing & t) {
         const std::vector<std::pair<std::string, std::string>> cases = {
@@ -1217,6 +1239,9 @@ int main(int argc, char ** argv) {
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
+#ifdef NVL_PASCAL_H2O
+    t.test("decision_prefix",                 test_decision_prefix);
+#endif
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

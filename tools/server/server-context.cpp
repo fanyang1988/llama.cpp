@@ -4192,6 +4192,11 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+#ifdef NVL_PASCAL_H2O
+                                if (slot.task->decision.prefix_end > 0) {
+                                    n_past = std::min(n_past, slot.task->decision.prefix_end);
+                                }
+#endif
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -4279,6 +4284,10 @@ private:
                             const int n_prefix = n_past;
 #ifdef NVL_PASCAL_H2O
                             slot.decision_target = 8 * (std::min(n_past, slot.task->n_tokens() - 1) / 8);
+                            if (slot.task->decision.prefix_end > 0) {
+                                slot.decision_target = slot.task->decision.prefix_end;
+                                SLT_INF(slot, "PASCAL_GROUP target=%d\n", slot.decision_target);
+                            }
 #endif
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
@@ -6681,6 +6690,15 @@ void server_routes::init_routes() {
                     }
                 }
             }
+#ifdef NVL_PASCAL_H2O
+            if (params.n_parallel == 1 && params.n_ctx_checkpoints > 0 &&
+                    decision.type == COMMON_DECISION_TYPE_H2O_LIGHTNING && files.empty()) {
+                const int32_t prefix = server_decision_prefix(tasks);
+                for (auto & task : tasks) {
+                    task.decision.prefix_end = prefix;
+                }
+            }
+#endif
             if (decision.can_share_prompt()) {
                 tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
             }

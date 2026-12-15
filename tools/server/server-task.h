@@ -222,6 +222,9 @@ struct server_task {
         int32_t                  pointer = -1;
         // if set, the prompt must be the only sequence of its batch
         bool                     no_batching = false;
+#ifdef NVL_PASCAL_H2O
+        int32_t                  prefix_end = 0; // sequential reuse, independent of parent/child scheduling
+#endif
 
         // if set, the outputs are the pooled embeddings of the sequence, one score per class
         bool                     pooled = false;

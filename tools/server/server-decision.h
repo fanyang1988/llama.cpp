@@ -219,3 +219,7 @@ std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & fil
 
 // write "<|name|>" with U+00A6 in place of "|", so text from the request is not parsed as special tokens
 std::string server_decision_escape_special_tokens(const std::string & text);
+
+#ifdef NVL_PASCAL_H2O
+int32_t server_decision_prefix(const std::vector<server_task> & tasks);
+#endif
