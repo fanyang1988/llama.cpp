@@ -75,10 +75,31 @@ struct server_decision_cache {
         return target;
     }
 
-    // 只有原计划会从零算出完全相同的首块，才可直接退回组内的短前缀。
+    // 从零预填充只能包含完整的 512 块和至多一个尾块。不能只比较末位。
+    static bool cold_prefix(int32_t end, const cuts & ends) {
+        if (end <= 0 || end > max_tokens) {
+            return false;
+        }
+        int32_t pos = 0;
+        for (const auto next : ends) {
+            if (next != std::min(pos + 512, end)) {
+                return false;
+            }
+            if (next == end) {
+                return true;
+            }
+            pos = next;
+        }
+        return false;
+    }
+
+    static bool can_retain(int32_t kept, int32_t target, int32_t shared, const cuts & saved) {
+        return kept < target && kept == shared / 8 * 8 && !saved.empty() && saved.back() == kept &&
+               cold_prefix(kept, saved);
+    }
+
     static bool can_resume(int32_t anchor, int32_t target, int32_t common, const cuts & previous) {
-        return anchor > 0 && anchor < 512 && anchor == target && common >= anchor &&
-               !previous.empty() && previous.front() == anchor;
+        return anchor == target && common >= anchor && cold_prefix(anchor, previous);
     }
 
     static bool pin_short(int32_t target, int32_t n, int32_t shared, int32_t displaced) {

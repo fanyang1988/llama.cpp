@@ -502,13 +502,18 @@ struct server_slot {
         return true;
     }
 
-    bool restore_decision_state(const std::shared_ptr<const common_prompt_checkpoint> & checkpoint) {
+    bool restore_decision_state(const std::shared_ptr<const common_prompt_checkpoint> & checkpoint, bool resume) {
         for (size_t i = 0; i < device_pool.size(); ++i) {
             const auto & e = device_pool[i];
             if (e.checkpoint.lock() == checkpoint && e.state) {
                 SLT_INF(*this, "PASCAL_RESTORE index=%zu tokens=%" PRId64 "\n", i, checkpoint->n_tokens);
                 decision_ends = e.ends;
-                return llama_recurrent_snapshot_restore(ctx_tgt, id, *e.state);
+                if (!llama_recurrent_snapshot_restore(ctx_tgt, id, *e.state)) {
+                    return false;
+                }
+                // 组内回退必须让原位 KV 和循环状态同时回到同一个块末。
+                return !resume || (llama_memory_seq_rm(llama_get_memory(ctx_tgt), id, checkpoint->n_tokens, -1) &&
+                                   llama_decision_head_valid(ctx_tgt, id, checkpoint->n_tokens));
             }
         }
         return false;
@@ -4516,18 +4521,25 @@ private:
                                         reuse = {slot.decision_target, slot.decision_target, slot.decision_anchor};
                                     }
                                     if (reuse.ckpt && (reuse.n_past != reuse.ckpt->n_tokens ||
-                                            !slot.restore_decision_state(reuse.ckpt))) {
+                                            !slot.restore_decision_state(reuse.ckpt, resume))) {
                                         SLT_WRN(slot, "%s", "PASCAL_RESTORE_FAILED: replaying full input\n");
                                         reuse = {};
-                                        slot.prompt.checkpoints.clear();
-                                        slot.decision_anchor.reset();
+                                        if (resume) {
+                                            // 裁尾可能已部分生效。本题禁止再次查找活跃 KV，按原计划重算。
+                                            slot.prompt_clear();
+                                            server_decision_cache::extend(slot.decision_ends, slot.decision_target);
+                                            server_decision_cache::extend(slot.decision_ends, slot.task->n_tokens());
+                                        } else {
+                                            slot.prompt.checkpoints.clear();
+                                            slot.decision_anchor.reset();
+                                        }
                                     } else if (resume) {
                                         slot.prompt.checkpoints.clear();
                                         slot.prompt.checkpoints.push_back(std::move(slot.decision_anchor));
                                         SLT_INF(slot, "PASCAL_ANCHOR_HIT tokens=%d\n", reuse.n_past);
-                                    } else if (slot.decision_group >= 0 && reuse.ckpt && slot.decision_ends.size() == 1 &&
-                                               reuse.n_past < 512 && reuse.n_past < slot.decision_target &&
-                                               reuse.n_past == slot.task->decision.prefix_end / 8 * 8) {
+                                    } else if (slot.decision_group >= 0 && reuse.ckpt &&
+                                               server_decision_cache::can_retain(reuse.n_past, slot.decision_target,
+                                                   slot.task->decision.prefix_end, slot.decision_ends)) {
                                         // 持有既有快照，避免较深的下一份检查点覆盖组内公共起点。
                                         slot.decision_anchor = reuse.ckpt;
                                     }
