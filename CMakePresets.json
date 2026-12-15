@@ -12,6 +12,26 @@
         }
     },
     {
+        "name": "pascal-h2o",
+        "displayName": "Pascal H2O decision server (CUDA 12, sm_61)",
+        "inherits": "base",
+        "cacheVariables": {
+            "CMAKE_BUILD_TYPE": "Release",
+            "CMAKE_CUDA_ARCHITECTURES": "61",
+            "CMAKE_CUDA_FLAGS": "-DNVL_PASCAL_H2O",
+            "CMAKE_CXX_FLAGS": "-DNVL_PASCAL_H2O",
+            "GGML_CUDA": "ON",
+            "GGML_NATIVE": "OFF",
+            "GGML_CUDA_NCCL": "OFF",
+            "LLAMA_BUILD_TESTS": "ON",
+            "LLAMA_BUILD_EXAMPLES": "OFF",
+            "LLAMA_BUILD_APP": "OFF",
+            "LLAMA_BUILD_UI": "OFF",
+            "LLAMA_USE_PREBUILT_UI": "OFF",
+            "LLAMA_OPENSSL": "OFF"
+        }
+    },
+    {
         "name": "sycl-base",
         "hidden": true,
         "generator": "Ninja",

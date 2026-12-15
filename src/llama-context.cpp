@@ -3667,6 +3667,12 @@ public:
 
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
 
+#ifdef NVL_PASCAL_H2O
+                    if (!mbuf_cur.buf) {
+                        LLAMA_LOG_ERROR("%s: no space for recurrent checkpoint\n", __func__);
+                        return;
+                    }
+#endif
                     LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
                 } else {
                     //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
@@ -3942,6 +3948,75 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
         return 0;
     }
 }
+
+#ifdef NVL_PASCAL_H2O
+struct llama_recurrent_snapshot {
+    llama_context * owner = nullptr;
+    llama_seq_id seq = -1;
+    std::vector<uint8_t> metadata;
+    llama_memory_buffers buffers;
+};
+
+bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
+                                    std::shared_ptr<llama_recurrent_snapshot> & state) {
+    auto * memory = ctx->get_memory();
+    if (!memory || (state && !state.unique())) {
+        return false;
+    }
+    ctx->synchronize();
+    try {
+        if (!state || state->owner != ctx || state->seq != seq) {
+            state = std::make_shared<llama_recurrent_snapshot>();
+        }
+        state->owner = nullptr;
+        llama_io_write_dummy size(true);
+        memory->state_write(size, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        state->metadata.resize(size.n_bytes());
+        {
+            // Device copies are submitted when the writer leaves scope.
+            llama_io_write_device out(state->metadata.data(), state->metadata.size(), state->buffers);
+            memory->state_write(out, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (out.n_bytes() != size.n_bytes()) {
+                return false;
+            }
+        }
+        if (state->buffers.empty()) {
+            return false;
+        }
+        for (const auto & item : state->buffers) {
+            if (!item.second.buf) {
+                state.reset();
+                return false;
+            }
+        }
+        state->seq = seq;
+        state->owner = ctx;
+        return true;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return false;
+    }
+}
+
+bool llama_recurrent_snapshot_restore(llama_context * ctx, llama_seq_id seq,
+                                       const llama_recurrent_snapshot & state) {
+    if (state.owner != ctx || state.seq != seq || !ctx->get_memory()) {
+        return false;
+    }
+    ctx->synchronize();
+    llama_io_read_device in(state.metadata.data(), state.metadata.size(), state.buffers);
+    try {
+        ctx->get_memory()->state_read(in, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (in.n_bytes() == state.metadata.size()) {
+            return true;
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+    }
+    in.discard();
+    return false;
+}
+#endif
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 

@@ -192,7 +192,15 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             }
         } else {
             // Full attention layer
+#ifdef NVL_PASCAL_H2O
+            // Preserve the calibrated projection width: early cropping bypasses SQ on the final block.
+            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, nullptr, il);
+            if (crop_last) {
+                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+            }
+#else
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, crop_last ? inp_out_ids : nullptr, il);
+#endif
         }
 
         if (crop_last) {

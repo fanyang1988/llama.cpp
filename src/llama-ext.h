@@ -12,6 +12,17 @@
 #include <string>
 #include <vector>
 
+#ifdef NVL_PASCAL_H2O
+#include <memory>
+
+// Each snapshot owns its own recurrent tensors. Attention KV remains in the slot.
+struct llama_recurrent_snapshot;
+LLAMA_API bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
+                                              std::shared_ptr<llama_recurrent_snapshot> & state);
+LLAMA_API bool llama_recurrent_snapshot_restore(llama_context * ctx, llama_seq_id seq,
+                                                 const llama_recurrent_snapshot & state);
+#endif
+
 //
 // llama architecture queries
 //

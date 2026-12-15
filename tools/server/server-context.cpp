@@ -352,6 +352,45 @@ struct server_slot {
 
     server_prompt prompt;
 
+#ifdef NVL_PASCAL_H2O
+    int32_t decision_target = 0;
+    struct device_entry {
+        std::weak_ptr<const common_prompt_checkpoint> checkpoint;
+        std::shared_ptr<llama_recurrent_snapshot> state;
+    };
+    std::vector<device_entry> device_pool;
+
+    bool save_decision_state(const std::shared_ptr<common_prompt_checkpoint> & checkpoint, size_t capacity) {
+        auto it = std::find_if(device_pool.begin(), device_pool.end(), [](const device_entry & e) {
+            return e.checkpoint.expired();
+        });
+        if (it == device_pool.end()) {
+            if (device_pool.size() >= capacity) {
+                return false;
+            }
+            device_pool.emplace_back();
+            it = device_pool.end() - 1;
+        }
+        if (!llama_recurrent_snapshot_save(ctx_tgt, id, it->state)) {
+            return false;
+        }
+        it->checkpoint = checkpoint;
+        SLT_INF(*this, "PASCAL_SAVE index=%td tokens=%" PRId64 "\n", it - device_pool.begin(), checkpoint->n_tokens);
+        return true;
+    }
+
+    bool restore_decision_state(const std::shared_ptr<const common_prompt_checkpoint> & checkpoint) {
+        for (size_t i = 0; i < device_pool.size(); ++i) {
+            const auto & e = device_pool[i];
+            if (e.checkpoint.lock() == checkpoint && e.state) {
+                SLT_INF(*this, "PASCAL_RESTORE index=%zu tokens=%" PRId64 "\n", i, checkpoint->n_tokens);
+                return llama_recurrent_snapshot_restore(ctx_tgt, id, *e.state);
+            }
+        }
+        return false;
+    }
+#endif
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -1373,6 +1412,15 @@ private:
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
         }
+
+#ifdef NVL_PASCAL_H2O
+        if (decision.type != COMMON_DECISION_TYPE_H2O_LIGHTNING || params_base.n_parallel != 1 ||
+                llama_n_ubatch(ctx_tgt) != 512 || has_spec || llama_n_rs_seq(ctx_tgt) != 0 ||
+                params_base.cache_ram_mib != 0 || params_base.n_ctx_checkpoints > 3) {
+            SRV_ERR("%s", "Pascal H2O requires one slot, ubatch 512, no RAM cache or draft, and 0-3 checkpoints\n");
+            return false;
+        }
+#endif
 
         n_ctx = llama_n_ctx(ctx_tgt);
 
@@ -2788,6 +2836,16 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+#ifdef NVL_PASCAL_H2O
+        if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
+            if (!slot.save_decision_state(ckpt, params_base.n_ctx_checkpoints)) {
+                SLT_WRN(slot, "%s", "PASCAL_SAVE_FAILED: continuing without this checkpoint\n");
+                return;
+            }
+            slot.prompt.checkpoints.push_back(std::move(ckpt));
+            return;
+        }
+#endif
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -2842,6 +2900,12 @@ private:
     // returns false if the appendix could not be written completely
     bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
         n_written = 0;
+#ifdef NVL_PASCAL_H2O
+        // Device snapshots are valid only for this slot's live KV.
+        if (!slot.device_pool.empty()) {
+            return true;
+        }
+#endif
         if (slot.prompt.checkpoints.empty()) {
             return true;
         }
@@ -4213,6 +4277,9 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+#ifdef NVL_PASCAL_H2O
+                            slot.decision_target = 8 * (std::min(n_past, slot.task->n_tokens() - 1) / 8);
+#endif
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
@@ -4269,6 +4336,18 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
+#ifdef NVL_PASCAL_H2O
+                                if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
+                                    if (reuse.ckpt && (reuse.n_past != reuse.ckpt->n_tokens ||
+                                            !slot.restore_decision_state(reuse.ckpt))) {
+                                        SLT_WRN(slot, "%s", "PASCAL_RESTORE_FAILED: replaying full input\n");
+                                        reuse = {};
+                                        slot.prompt.checkpoints.clear();
+                                    }
+                                    SLT_INF(slot, "H2O_CHECKPOINT lcp=%d kept=%d restored=%d target=%d\n",
+                                            n_past, reuse.n_past, bool(reuse.ckpt), slot.decision_target);
+                                } else
+#endif
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
@@ -4390,6 +4469,14 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
+#ifdef NVL_PASCAL_H2O
+                    const bool decision_cache = slot.task->type == SERVER_TASK_TYPE_DECISION &&
+                        params_base.n_ctx_checkpoints > 0 && slot.task->params.cache_prompt &&
+                        !slot.task->is_stateless() && !input_tokens.has_mtmd;
+                    const bool save_prefix = decision_cache && slot.decision_target > 0 &&
+                        std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                            [&](const auto & c) { return c->n_tokens == slot.decision_target; });
+#endif
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
                     // make checkpoints only for completion tasks
@@ -4499,6 +4586,11 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
+#ifdef NVL_PASCAL_H2O
+                        if (save_prefix && slot.prompt.n_tokens() == slot.decision_target) {
+                            break;
+                        }
+#endif
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -4584,6 +4676,11 @@ private:
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+#ifdef NVL_PASCAL_H2O
+                    if (decision_cache) {
+                        do_checkpoint = save_prefix && n_tokens_start == slot.decision_target && pos_min >= 0;
+                    }
+#endif
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

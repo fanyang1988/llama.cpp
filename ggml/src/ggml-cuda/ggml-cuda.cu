@@ -1144,6 +1144,12 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+#ifdef NVL_PASCAL_H2O
+    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        extern void nvl_pascal_free_weights(ggml_backend_buffer_t);
+        nvl_pascal_free_weights(buffer);
+    }
+#endif
     delete ctx;
 }
 

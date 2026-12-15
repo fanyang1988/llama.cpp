@@ -3,6 +3,9 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#ifdef NVL_PASCAL_H2O
+#include "pascal-sq.cuh"
+#endif
 
 #include <climits>
 #include <cstdint>
@@ -203,6 +206,12 @@ void ggml_cuda_mul_mat_q(
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
+
+#ifdef NVL_PASCAL_H2O
+    if (nvl_try_w8a8(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
+#endif
 
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
