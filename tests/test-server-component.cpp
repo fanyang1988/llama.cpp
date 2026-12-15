@@ -3,6 +3,9 @@
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#ifdef NVL_PASCAL_H2O
+#include "../tools/server/server-decision-cache.h"
+#endif
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
@@ -505,6 +508,83 @@ static std::string escaped(const std::string & name) {
 }
 
 #ifdef NVL_PASCAL_H2O
+static void test_decision_cache(testing & t) {
+    using cache = server_decision_cache;
+    t.assert_equal("aligned full head", 8192, cache::capture(512, 8500, 0));
+    t.assert_equal("leave readout", 7680, cache::capture(0, 8192, 0));
+    t.assert_equal("relative boundary", 3624, cache::capture(40, 3972, 3830));
+    t.assert_equal("short group", 0, cache::capture(40, 3972, 510));
+    t.assert_equal("target past budget", 0, cache::capture(8304, 9100, 0));
+
+    t.assert_equal("short rollback", 112, cache::capture(112, 260, 0, 216));
+    t.assert_equal("cold short prompt", 0, cache::capture(112, 260, 0, 0));
+    t.assert_equal("long head first", 624, cache::capture(112, 720, 0, 216));
+    t.assert_equal("below first block", 0, cache::capture(0, 511, 0));
+    t.assert_equal("exact first block", 0, cache::capture(0, 512, 0));
+    t.assert_equal("one readout after block", 512, cache::capture(0, 513, 0));
+
+    cache::cuts replay = {40, 112};
+    cache::extend(replay, 3824);
+    t.assert_equal("failed restore keeps first cut", 40, cache::next_split(replay, 0, 3824));
+    t.assert_equal("replay short ancestor", 112, cache::next_split(replay, 40, 3824));
+    t.assert_equal("skip full blocks", 3824, cache::next_split(replay, 112, 3824));
+    t.assert_equal("resume later batch", 3824, cache::next_split(replay, 2160, 3824));
+    t.assert_equal("native target", 112, cache::next_split({}, 0, 112));
+
+    cache bank;
+    llama_tokens input(8193, 0);
+    cache::cuts ends;
+    cache::extend(ends, (int32_t) input.size());
+    auto write = [](common_state_data & data) { return data.size(); };
+    for (int i = 1; i <= 4; ++i) {
+        input.front() = i;
+        t.assert_true("fill", bank.save(input, ends, 8192, 8, write));
+    }
+    t.assert_true("protect four long heads", !bank.can_admit(112));
+    t.assert_true("reject short replacement", !bank.save(input, {112}, 112, 8, write));
+    input.front() = 1;
+    auto hit = bank.find(input, ends, 0);
+    t.assert_true("return after three branches", hit != bank.heads.end());
+    if (hit == bank.heads.end()) {
+        return;
+    }
+    bank.heads.splice(bank.heads.begin(), bank.heads, hit);
+    input.front() = 5;
+    t.assert_true("insert fifth", bank.save(input, ends, 8192, 8, write));
+    t.assert_true("bounded", bank.heads.size() == 4);
+    input.front() = 2;
+    t.assert_true("evict least recent", bank.find(input, ends, 0) == bank.heads.end());
+    input.front() = 1;
+    input.back() = 77;
+    t.assert_true("new suffix", bank.find(input, ends, 0) != bank.heads.end());
+    t.assert_true("no duplicate work", bank.find(input, ends, 8192) == bank.heads.end());
+    input[8100] = 9;
+    t.assert_true("changed prefix", bank.find(input, ends, 0) == bank.heads.end());
+    input[8100] = 0;
+    t.assert_true("zero length save", !bank.save(input, ends, 0, 1, write));
+    t.assert_true("too large", !bank.save(input, ends, 8192, cache::max_bytes + 1, write));
+    t.assert_true("off boundary", !bank.save(input, ends, 7777, 1, write));
+    input.resize(8192);
+    t.assert_true("full prompt needs logits", bank.find(input, ends, 0) == bank.heads.end());
+    bank.heads.clear();
+    t.assert_true("first cut", bank.save(input, {40, 112}, 112, 2, write));
+    t.assert_true("different numerics", bank.find(input, {112}, 0) == bank.heads.end());
+    t.assert_true("failed write", !bank.save(input, ends, 512, 8, [](common_state_data &) { return size_t(7); }));
+    t.assert_true("partial state invisible", bank.find(input, ends, 0) == bank.heads.end());
+    t.assert_true("longer candidate", bank.save(input, {40, 112, 624}, 624, 8, write));
+    auto best = bank.find(input, {40, 112, 624}, 0);
+    t.assert_true("longest compatible", best != bank.heads.end() && best->tokens.size() == 624);
+    t.assert_true("second long head", bank.save(input, ends, 1024, 8, write));
+    t.assert_true("third long head", bank.save(input, ends, 1536, 8, write));
+    t.assert_true("reuse short slot", bank.save(input, {80}, 80, 8, write));
+    t.assert_true("old short gone", bank.find(input, {40, 112}, 0) == bank.heads.end());
+    t.assert_true("preserve long ancestor", bank.find(input, {40, 112, 624}, 0) != bank.heads.end());
+    t.assert_true("allocation failure", !bank.save(input, {72}, 72, 8, [](common_state_data &) -> size_t {
+        throw std::bad_alloc();
+    }));
+    t.assert_true("no partial head after allocation failure", bank.find(input, {72}, 0) == bank.heads.end());
+}
+
 static void test_decision_prefix(testing & t) {
     std::vector<server_task> tasks;
     auto add = [&](const llama_tokens & tokens) {
@@ -1240,6 +1320,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
 #ifdef NVL_PASCAL_H2O
+    t.test("decision_cache",                  test_decision_cache);
     t.test("decision_prefix",                 test_decision_prefix);
 #endif
     t.test("decision_escape",                 test_decision_escape);

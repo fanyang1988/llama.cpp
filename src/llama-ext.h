@@ -15,6 +15,9 @@
 #ifdef NVL_PASCAL_H2O
 #include <memory>
 
+// 检查完整注意力位置及同一末位的 GDN 状态。
+LLAMA_API bool llama_decision_head_valid(llama_context * ctx, llama_seq_id seq, int32_t n);
+
 // Each snapshot owns its own recurrent tensors. Attention KV remains in the slot.
 struct llama_recurrent_snapshot;
 LLAMA_API bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,

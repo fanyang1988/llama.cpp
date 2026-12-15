@@ -15,6 +15,7 @@ add_library(${TARGET} STATIC
     server-common.h
     server-decision.cpp
     server-decision.h
+    server-decision-cache.h
     server-context.cpp
     server-context.h
     server-realtime.cpp

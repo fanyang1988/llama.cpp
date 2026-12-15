@@ -5,6 +5,9 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
+#ifdef NVL_PASCAL_H2O
+#include "server-decision-cache.h"
+#endif
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -354,9 +357,81 @@ struct server_slot {
 
 #ifdef NVL_PASCAL_H2O
     int32_t decision_target = 0;
+    int32_t decision_capture = 0;
+    bool decision_lookup = false;
+    bool decision_seen_full_block = false;
+    server_decision_cache decision_cache;
+    server_decision_cache::cuts decision_ends;
+
+    void save_head() {
+        const int32_t n = prompt.n_tokens();
+        if (!decision_cache.can_admit(n)) {
+            SLT_INF(*this, "PASCAL_HEAD_SKIP tokens=%d reason=long_heads\n", n);
+            return;
+        }
+        llama_synchronize(ctx_tgt);
+        const auto start = ggml_time_us();
+        const size_t bytes = llama_state_seq_get_size(ctx_tgt, id);
+        const bool evict = decision_cache.heads.size() == server_decision_cache::max_heads;
+        if (!llama_decision_head_valid(ctx_tgt, id, n) ||
+                !decision_cache.save(task->tokens.get_tokens(), decision_ends, n, bytes, [&](common_state_data & data) {
+                    return llama_state_seq_get_data(ctx_tgt, data.data(), data.size(), id);
+                })) {
+            SLT_WRN(*this, "PASCAL_HEAD_SAVE_FAILED tokens=%d bytes=%zu\n", n, bytes);
+            return;
+        }
+        SLT_INF(*this, "PASCAL_HEAD_SAVE tokens=%d bytes=%zu heads=%zu evict=%d us=%" PRId64 "\n",
+                n, bytes, decision_cache.heads.size(), evict, ggml_time_us() - start);
+    }
+
+    int32_t restore_head() {
+        const auto & input = task->tokens.get_tokens();
+        const int32_t kept = prompt.n_tokens();
+        auto & heads = decision_cache.heads;
+        auto it = decision_cache.find(input, decision_ends, kept);
+        if (it == heads.end()) {
+            decision_lookup = false;
+            SLT_INF(*this, "PASCAL_HEAD_MISS kept=%d capture=%d heads=%zu\n", kept, decision_capture, heads.size());
+            return 0;
+        }
+        const int32_t n = it->tokens.size();
+        // 必须先实际生成主检查点，确保下一题的恢复路径不受本次长命中影响。
+        if (kept < decision_target && decision_target < n) {
+            return 0;
+        }
+        decision_lookup = false;
+        const auto start = ggml_time_us();
+        const auto & data = it->data;
+        bool restored = false;
+        try {
+            restored = llama_state_seq_set_data(ctx_tgt, data.data(), data.size(), id) == data.size() &&
+                       llama_decision_head_valid(ctx_tgt, id, n);
+        } catch (const std::bad_alloc &) {
+            // 序列读取器本身也可能分配失败，按部分恢复处理。
+        }
+        if (!restored) {
+            SLT_WRN(*this, "PASCAL_HEAD_RESTORE_FAILED tokens=%d, replaying input\n", n);
+            auto ends = std::move(decision_ends);
+            prompt_clear();
+            decision_ends = std::move(ends);
+            return -1;
+        }
+        for (int32_t i = kept; i < n; ++i) {
+            prompt.tokens.push_back(input[i]);
+        }
+        heads.splice(heads.begin(), heads, it);
+        if (decision_capture <= n) {
+            decision_capture = 0;
+        }
+        SLT_INF(*this, "PASCAL_HEAD_HIT tokens=%d extra=%d bytes=%zu us=%" PRId64 "\n",
+                n, n - kept, data.size(), ggml_time_us() - start);
+        return n - kept;
+    }
+
     struct device_entry {
         std::weak_ptr<const common_prompt_checkpoint> checkpoint;
         std::shared_ptr<llama_recurrent_snapshot> state;
+        server_decision_cache::cuts ends;
     };
     std::vector<device_entry> device_pool;
 
@@ -375,6 +450,7 @@ struct server_slot {
             return false;
         }
         it->checkpoint = checkpoint;
+        it->ends.assign(decision_ends.begin(), std::upper_bound(decision_ends.begin(), decision_ends.end(), checkpoint->n_tokens));
         SLT_INF(*this, "PASCAL_SAVE index=%td tokens=%" PRId64 "\n", it - device_pool.begin(), checkpoint->n_tokens);
         return true;
     }
@@ -384,6 +460,7 @@ struct server_slot {
             const auto & e = device_pool[i];
             if (e.checkpoint.lock() == checkpoint && e.state) {
                 SLT_INF(*this, "PASCAL_RESTORE index=%zu tokens=%" PRId64 "\n", i, checkpoint->n_tokens);
+                decision_ends = e.ends;
                 return llama_recurrent_snapshot_restore(ctx_tgt, id, *e.state);
             }
         }
@@ -439,6 +516,12 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+#ifdef NVL_PASCAL_H2O
+        decision_cache.heads.clear();
+        decision_ends.clear();
+        decision_lookup = false;
+        decision_capture = 0;
+#endif
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -1417,7 +1500,7 @@ private:
         if (decision.type != COMMON_DECISION_TYPE_H2O_LIGHTNING || params_base.n_parallel != 1 ||
                 llama_n_ubatch(ctx_tgt) != 512 || has_spec || llama_n_rs_seq(ctx_tgt) != 0 ||
                 params_base.cache_ram_mib != 0 || params_base.n_ctx_checkpoints > 3) {
-            SRV_ERR("%s", "Pascal H2O requires one slot, ubatch 512, no RAM cache or draft, and 0-3 checkpoints\n");
+            SRV_ERR("%s", "Pascal H2O requires one slot, ubatch 512, --cache-ram 0, no draft, and 0-3 checkpoints\n");
             return false;
         }
 #endif
@@ -3169,6 +3252,11 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+#ifdef NVL_PASCAL_H2O
+                            if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
+                                slot.prompt_clear();
+                            }
+#endif
                             slot.release();
                             break;
                         }
@@ -3396,6 +3484,9 @@ private:
                         }
 
                         slot->prompt.clear();
+#ifdef NVL_PASCAL_H2O
+                        slot->decision_cache.heads.clear();
+#endif
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
@@ -4102,6 +4193,22 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
+#ifdef NVL_PASCAL_H2O
+                        const int32_t previous_checkpoint = slot.prompt.checkpoints.empty() ? 0 :
+                            (int32_t) slot.prompt.checkpoints.back()->n_tokens;
+                        slot.decision_ends.clear();
+                        slot.decision_target = 0;
+                        // 首个完整块用于 SQ 校准，不能跨请求复用该次预填充的状态。
+                        slot.decision_lookup = slot.decision_seen_full_block && slot.task->type == SERVER_TASK_TYPE_DECISION &&
+                            params_base.n_ctx_checkpoints > 0 && slot.task->params.cache_prompt &&
+                            !slot.task->is_stateless() && !input_tokens.has_mtmd && slot.lora.empty() &&
+                            slot.task->decision.pos_first() < 0 && slot.task->decision.label_pos.empty() &&
+                            slot.task->n_tokens_shared == 0 && n_batch % 512 == 0 && n_tokens_prev == 0;
+                        slot.decision_capture = 0;
+                        if (!slot.decision_lookup) {
+                            slot.decision_cache.heads.clear();
+                        }
+#endif
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -4192,11 +4299,6 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
-#ifdef NVL_PASCAL_H2O
-                                if (slot.task->decision.prefix_end > 0) {
-                                    n_past = std::min(n_past, slot.task->decision.prefix_end);
-                                }
-#endif
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -4284,10 +4386,6 @@ private:
                             const int n_prefix = n_past;
 #ifdef NVL_PASCAL_H2O
                             slot.decision_target = 8 * (std::min(n_past, slot.task->n_tokens() - 1) / 8);
-                            if (slot.task->decision.prefix_end > 0) {
-                                slot.decision_target = slot.task->decision.prefix_end;
-                                SLT_INF(slot, "PASCAL_GROUP target=%d\n", slot.decision_target);
-                            }
 #endif
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
@@ -4413,6 +4511,20 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+#ifdef NVL_PASCAL_H2O
+                        if (slot.decision_lookup && n_past > 0 &&
+                                (slot.decision_ends.empty() || slot.decision_ends.back() != n_past)) {
+                            // 外部载入的状态没有可核对的历史分块，仍走原生路径。
+                            slot.decision_lookup = false;
+                        }
+                        if (slot.decision_lookup) {
+                            server_decision_cache::extend(slot.decision_ends, slot.decision_target);
+                            server_decision_cache::extend(slot.decision_ends, slot.task->n_tokens());
+                            slot.decision_capture = server_decision_cache::capture(
+                                slot.decision_target, slot.task->n_tokens(), slot.task->decision.prefix_end,
+                                n_past == 0 ? previous_checkpoint : 0);
+                        }
+#endif
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -4482,9 +4594,36 @@ private:
                     const bool decision_cache = slot.task->type == SERVER_TASK_TYPE_DECISION &&
                         params_base.n_ctx_checkpoints > 0 && slot.task->params.cache_prompt &&
                         !slot.task->is_stateless() && !input_tokens.has_mtmd;
-                    const bool save_prefix = decision_cache && slot.decision_target > 0 &&
-                        std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
-                            [&](const auto & c) { return c->n_tokens == slot.decision_target; });
+                    const auto needs_checkpoint = [&]() {
+                        return decision_cache && slot.decision_target > 0 &&
+                            std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                                [&](const auto & c) { return c->n_tokens == slot.decision_target; });
+                    };
+                    const auto save_target = [&]() {
+                        if (slot.prompt.n_tokens() == slot.decision_target && needs_checkpoint()) {
+                            const auto mem = llama_get_memory(ctx_tgt);
+                            create_checkpoint(slot, 0, llama_memory_seq_pos_min(mem, slot.id), llama_memory_seq_pos_max(mem, slot.id));
+                        }
+                    };
+                    save_target();
+                    if (slot.decision_lookup) {
+                        const int32_t extra = slot.restore_head();
+                        if (extra < 0) {
+                            metrics.n_prompt_cached -= slot.stats.n_prompt_cached;
+                            slot.stats.n_prompt_cached = 0;
+                        } else if (extra > 0) {
+                            slot.stats.n_prompt_cached += extra;
+                            metrics.add_prompt_cached(extra);
+                            save_target();
+                        }
+                    }
+                    if (slot.decision_capture > 0 && slot.prompt.n_tokens() == slot.decision_capture) {
+                        slot.save_head();
+                        slot.decision_capture = 0;
+                    }
+                    const int32_t decision_split = slot.prompt.n_tokens() < slot.decision_target && needs_checkpoint()
+                        ? server_decision_cache::next_split(slot.decision_ends, slot.prompt.n_tokens(), slot.decision_target)
+                        : 0;
 #endif
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
@@ -4596,7 +4735,8 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
 #ifdef NVL_PASCAL_H2O
-                        if (save_prefix && slot.prompt.n_tokens() == slot.decision_target) {
+                        if (slot.prompt.n_tokens() == decision_split ||
+                                slot.prompt.n_tokens() == slot.decision_capture) {
                             break;
                         }
 #endif
@@ -4685,11 +4825,6 @@ private:
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
-#ifdef NVL_PASCAL_H2O
-                    if (decision_cache) {
-                        do_checkpoint = save_prefix && n_tokens_start == slot.decision_target && pos_min >= 0;
-                    }
-#endif
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -4848,6 +4983,13 @@ private:
             // retry with half the batch size to try to find a free slot in the KV cache
             if (!try_clear_idle_slots()) {
                 n_batch /= 2;
+#ifdef NVL_PASCAL_H2O
+                // 缩小批次重试可能改变块边界，本题不再发布或恢复预定的完整状态。
+                auto & slot = slots.front();
+                slot.decision_lookup = false;
+                slot.decision_capture = 0;
+                slot.decision_ends.clear();
+#endif
             }
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
@@ -4856,6 +4998,11 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
+#ifdef NVL_PASCAL_H2O
+            if (batch.view.size() >= 512 && batch.slot_batched->task->type == SERVER_TASK_TYPE_DECISION) {
+                batch.slot_batched->decision_seen_full_block = true;
+            }
+#endif
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]

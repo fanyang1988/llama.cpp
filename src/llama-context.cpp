@@ -7,6 +7,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#ifdef NVL_PASCAL_H2O
+#include "llama-memory-hybrid.h"
+#endif
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -3950,6 +3953,29 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 }
 
 #ifdef NVL_PASCAL_H2O
+bool llama_decision_head_valid(llama_context * ctx, llama_seq_id seq, int32_t n) {
+    if (!ctx || seq < 0 || (uint32_t) seq >= ctx->n_seq_max() || n <= 0) {
+        return false;
+    }
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!mem || mem->get_mem_recr()->seq_pos_min(seq) != n - 1 ||
+                mem->get_mem_recr()->seq_pos_max(seq) != n - 1) {
+        return false;
+    }
+    // 无 SWA 的 H2O 各注意力层共用同一份单元映射。最大位置无法排除中间空洞。
+    const auto & cells = mem->get_mem_attn()->get_cells(seq).seq_pos_get(seq);
+    if (cells.size() != (size_t) n) {
+        return false;
+    }
+    llama_pos pos = 0;
+    for (const auto & cell : cells) {
+        if (cell.first != pos++) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct llama_recurrent_snapshot {
     llama_context * owner = nullptr;
     llama_seq_id seq = -1;
