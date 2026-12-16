@@ -168,7 +168,9 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     auto * inp = build_inp_mem_hybrid();
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // 校准完成的单槽决策在无读出块仍需更新所有层的 KV 和循环状态。
+    const bool kv_only = params.decision_rows && n_outputs == 0 && !hparams.is_recr(n_layer - 1);
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
@@ -193,6 +195,10 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         } else {
             // Full attention layer
 #ifdef NVL_PASCAL_H2O
+            if (kv_only && il == n_layer - 1) {
+                build_layer_attn(inp->get_attn(), cur, inp_pos, nullptr, il, true);
+                return;
+            }
             // Preserve the calibrated projection width: early cropping bypasses SQ on the final block.
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, nullptr, il);
             if (crop_last) {
@@ -257,7 +263,14 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     }
 
     // LM head
-    cur = build_lora_mm(model.output, cur);
+    auto * output = model.output;
+#ifdef NVL_PASCAL_H2O
+    if (params.decision_rows && n_outputs == 1) {
+        // 输入嵌入仍共享完整权重，只投影服务实际读取的词表区间。
+        output = ggml_view_2d(ctx0, output, output->ne[0], params.decision_rows, output->nb[1], 0);
+    }
+#endif
+    cur = build_lora_mm(output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -311,7 +324,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
         ggml_tensor *             inp_out_ids,
-        int                       il) {
+        int                       il, bool kv_only) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -357,6 +370,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
+
+    // 不展开 Q 分支，保持 K/V 的归一化、位置编码及缓存写入与完整图一致。
+    if (kv_only) {
+        return build_attn(inp, nullptr, nullptr, nullptr, Kcur, Vcur, nullptr, nullptr, nullptr, 0.0f, il);
+    }
 
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;

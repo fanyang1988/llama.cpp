@@ -366,6 +366,32 @@ struct server_slot {
     server_decision_cache decision_cache;
     server_decision_cache::cuts decision_ends;
 
+    // 组内额外持有至多一份循环状态。注意力 KV 只沿用仍在原位的连续前缀。
+    std::shared_ptr<llama_device_snapshot> branch_state;
+    int32_t branch_pos = 0;
+    int32_t branch_capture = 0;
+
+    void clear_branch() {
+        branch_state.reset();
+        branch_pos = branch_capture = 0;
+    }
+
+    void save_branch() {
+        const int32_t n = branch_capture;
+        branch_capture = 0;
+        llama_synchronize(ctx_tgt);
+        const auto start = ggml_time_us();
+        if (llama_decision_head_valid(ctx_tgt, id, n) &&
+                llama_recurrent_snapshot_save(ctx_tgt, id, branch_state)) {
+            branch_pos = n;
+            SLT_INF(*this, "PASCAL_BRANCH_SAVE tokens=%d bytes=%zu us=%" PRId64 "\n",
+                    n, llama_device_snapshot_bytes(*branch_state), ggml_time_us() - start);
+        } else {
+            clear_branch();
+            SLT_WRN(*this, "PASCAL_BRANCH_SAVE_FAILED tokens=%d\n", n);
+        }
+    }
+
     void save_head(int checkpoints) {
         const int32_t n = prompt.n_tokens();
         if (!decision_cache.can_admit(n)) {
@@ -511,6 +537,14 @@ struct server_slot {
                 if (!llama_recurrent_snapshot_restore(ctx_tgt, id, *e.state)) {
                     return false;
                 }
+                // 短单问即将覆盖浅层检查点。提前保留现有循环状态，首次退回即可命中。
+                if (!resume && decision_lookup && decision_ends.size() == 1 &&
+                        server_decision_cache::pin_short(checkpoint->n_tokens, task->n_tokens(),
+                                                         task->decision.prefix_end, decision_target)) {
+                    const bool retained = decision_cache.pin(task->tokens.get_tokens(), decision_ends,
+                                                              checkpoint->n_tokens, e.state);
+                    SLT_INF(*this, "PASCAL_EARLY_PIN tokens=%d retained=%d\n", int(checkpoint->n_tokens), retained);
+                }
                 // 组内回退必须让原位 KV 和循环状态同时回到同一个块末。
                 return !resume || (llama_memory_seq_rm(llama_get_memory(ctx_tgt), id, checkpoint->n_tokens, -1) &&
                                    llama_decision_head_valid(ctx_tgt, id, checkpoint->n_tokens));
@@ -570,6 +604,8 @@ struct server_slot {
         prompt.clear();
 #ifdef NVL_PASCAL_H2O
         decision_cache.heads.clear();
+        clear_branch();
+        decision_group = -1;
         decision_anchor.reset();
         decision_ends.clear();
         decision_lookup = false;
@@ -3547,6 +3583,7 @@ private:
 #ifdef NVL_PASCAL_H2O
                         slot->decision_cache.heads.clear();
                         slot->decision_anchor.reset();
+                        slot->clear_branch();
 #endif
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
@@ -4270,7 +4307,9 @@ private:
                         slot.decision_pin = false;
                         const int32_t group = slot.decision_lookup && params_base.n_ctx_checkpoints == 1
                             ? slot.task->decision.prefix_group : -1;
+                        slot.branch_capture = 0;
                         if (slot.decision_group != group || group < 0) {
+                            slot.clear_branch();
                             slot.decision_anchor.reset();
                         }
                         slot.decision_group = group;
@@ -4616,9 +4655,47 @@ private:
                             slot.decision_pin = n_past == 0 && server_decision_cache::pin_short(
                                 slot.decision_target, slot.task->n_tokens(), slot.task->decision.prefix_end, previous_checkpoint);
                             const int32_t live = server_decision_cache::live_prefix(previous_ends, slot.decision_ends, live_common);
+                            if (slot.branch_pos > live) {
+                                slot.clear_branch();
+                            }
                             if (live > n_past) {
                                 const int32_t extra = slot.restore_head(live);
                                 n_past = extra < 0 ? 0 : n_past + extra;
+                            }
+                            if (slot.decision_group >= 0) {
+                                const auto & plan = slot.task->decision;
+                                const int32_t pos = slot.branch_pos;
+                                // 优先原有主检查点与独立头。只替代从零重算，不跨过主检查点。
+                                if (plan.branch_read && !n_past && pos > 0 && pos <= slot.decision_target &&
+                                        slot.decision_cache.find(input_tokens.get_tokens(), slot.decision_ends, 0, live)
+                                            == slot.decision_cache.heads.end()) {
+                                    const auto start = ggml_time_us();
+                                    if (llama_recurrent_snapshot_restore(ctx_tgt, slot.id, *slot.branch_state) &&
+                                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, pos, -1) &&
+                                            llama_decision_head_valid(ctx_tgt, slot.id, pos)) {
+                                        const auto & tokens = input_tokens.get_tokens();
+                                        for (int j = 0; j < pos; ++j) {
+                                            slot.prompt.tokens.push_back(tokens[j]);
+                                        }
+                                        n_past = pos;
+                                        SLT_INF(slot, "PASCAL_BRANCH_HIT tokens=%d us=%" PRId64 "\n",
+                                                pos, ggml_time_us() - start);
+                                    } else {
+                                        SLT_WRN(slot, "PASCAL_BRANCH_RESTORE_FAILED tokens=%d\n", pos);
+                                        auto ends = std::move(slot.decision_ends);
+                                        slot.prompt_clear();
+                                        slot.decision_ends = std::move(ends);
+                                    }
+                                } else if (plan.branch_read) {
+                                    SLT_INF(slot, "PASCAL_BRANCH_MISS pos=%d kept=%d live=%d\n", pos, n_past, live);
+                                }
+                                if (slot.branch_pos > plan.branch_save) {
+                                    slot.clear_branch();
+                                }
+                                if (slot.decision_group >= 0 && !slot.branch_state && plan.branch_save > n_past &&
+                                        server_decision_cache::cold_prefix(plan.branch_save, slot.decision_ends)) {
+                                    slot.branch_capture = plan.branch_save;
+                                }
                             }
                         }
 #endif
@@ -4716,6 +4793,9 @@ private:
                             metrics.add_prompt_cached(extra);
                             save_target();
                         }
+                    }
+                    if (slot.branch_capture > 0 && slot.prompt.n_tokens() == slot.branch_capture) {
+                        slot.save_branch();
                     }
                     if (slot.decision_capture > 0 && slot.prompt.n_tokens() == slot.decision_capture) {
                         slot.save_head(std::max<int>(params_base.n_ctx_checkpoints, slot.device_pool.size()));
@@ -4836,6 +4916,7 @@ private:
 
 #ifdef NVL_PASCAL_H2O
                         if (slot.prompt.n_tokens() == decision_split ||
+                                slot.prompt.n_tokens() == slot.branch_capture ||
                                 slot.prompt.n_tokens() == slot.decision_capture) {
                             break;
                         }
@@ -5034,7 +5115,17 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+#ifdef NVL_PASCAL_H2O
+            const auto & owner = *batch.slot_batched;
+            if (owner.decision_seen_full_block && owner.task->type == SERVER_TASK_TYPE_DECISION &&
+                    owner.lora.empty() && !owner.task->tokens.has_mtmd && owner.task->decision.label_pos.empty() &&
+                    !owner.task->decision.labels.empty()) {
+                ret = llama_process_decision(ctx_tgt, batch.view.get(), owner.task->decision.labels);
+            } else
+#endif
+            {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5089,6 +5180,7 @@ private:
                 slot.decision_lookup = false;
                 slot.decision_pin = false;
                 slot.decision_capture = 0;
+                slot.clear_branch();
                 slot.decision_anchor.reset();
                 slot.decision_ends.clear();
 #endif
@@ -6946,6 +7038,9 @@ void server_routes::init_routes() {
                 for (auto & task : tasks) {
                     task.decision.prefix_end = prefix;
                     task.decision.prefix_group = prefix > 0 ? tasks.front().id : -1;
+                }
+                if (prefix > 0 && params.n_ctx_checkpoints == 1) {
+                    server_decision_plan_branches(tasks);
                 }
             }
 #endif

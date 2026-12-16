@@ -5,6 +5,7 @@
 #include "../tools/server/server-decision.h"
 #ifdef NVL_PASCAL_H2O
 #include "../tools/server/server-decision-cache.h"
+#include "../src/llama-ext.h"
 #endif
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
@@ -508,6 +509,14 @@ static std::string escaped(const std::string & name) {
 }
 
 #ifdef NVL_PASCAL_H2O
+static void test_decision_projection(testing & t) {
+    t.assert_equal("decision labels", 128u, llama_decision_projection_rows({32, 33, 57, 64, 89}));
+    t.assert_equal("edge labels", 128u, llama_decision_projection_rows({0, 127}));
+    t.assert_equal("empty labels", 0u, llama_decision_projection_rows({}));
+    t.assert_equal("unknown label", 0u, llama_decision_projection_rows({32, LLAMA_TOKEN_NULL, 33}));
+    t.assert_equal("wide vocabulary", 0u, llama_decision_projection_rows({32, 128, 33}));
+}
+
 static void test_decision_cache(testing & t) {
     using cache = server_decision_cache;
     t.assert_equal("aligned full head", 8192, cache::capture(512, 8500, 0));
@@ -518,6 +527,10 @@ static void test_decision_cache(testing & t) {
 
     t.assert_equal("no independent short rollback", 0, cache::capture(112, 260, 0));
     t.assert_true("keep only a previous GDN fork", cache::pin_short(112, 260, 0, 216));
+    t.assert_true("early pin before advancing", cache::pin_short(40, 1023, 0, 72));
+    t.assert_true("no pin for unchanged target", !cache::pin_short(40, 300, 0, 40));
+    t.assert_true("no pin when falling back", !cache::pin_short(72, 300, 0, 40));
+    t.assert_true("no full block pin", !cache::pin_short(512, 1023, 0, 520));
     t.assert_true("no pin on cold input", !cache::pin_short(112, 260, 0, 0));
     t.assert_true("no pin for shared group", !cache::pin_short(112, 260, 215, 216));
     t.assert_true("no pin past single threshold", !cache::pin_short(112, 1024, 0, 216));
@@ -654,6 +667,68 @@ static void test_decision_prefix(testing & t) {
     tasks.back().decision.label_pos.clear();
     add({5, 2, 3});
     t.assert_equal("unrelated", 0, server_decision_prefix(tasks));
+
+    // 后续分叉以相邻题的真实分词位置为准，较浅的题不能越过当前共享范围。
+    auto plan = [&](size_t outer, size_t inner) {
+        tasks.clear();
+        llama_tokens v(inner + 2, 1);
+        add(v);
+        v[inner] = 2;
+        add(v);
+        v[outer] = 3;
+        add(v);
+        server_decision_plan_branches(tasks);
+    };
+    plan(1023, 1032);
+    t.assert_equal("below floor", 0, tasks[0].decision.branch_save);
+    t.assert_true("skip short drop", !tasks[2].decision.branch_read);
+    plan(1024, 1032);
+    t.assert_equal("inclusive floor", 1024, tasks[0].decision.branch_save);
+    t.assert_equal("producer can move", 1024, tasks[1].decision.branch_save);
+    t.assert_true("one consumer", tasks[2].decision.branch_read && !tasks[1].decision.branch_read);
+    t.assert_equal("release after consumer", 0, tasks[2].decision.branch_save);
+    // 重用同一批任务重新规划时，旧读者不能残留。
+    tasks[2].tokens = server_tokens(tasks[1].tokens.get_tokens(), false);
+    server_decision_plan_branches(tasks);
+    t.assert_true("replan clears old reader", !tasks[2].decision.branch_read);
+    t.assert_equal("replan clears old save", 0, tasks[0].decision.branch_save);
+    plan(2736, 2744);
+    t.assert_equal("only complete blocks", 2560, tasks[0].decision.branch_save);
+    plan(2736, 2743);
+    t.assert_equal("same eight-token target", 0, tasks[0].decision.branch_save);
+    plan(8264, 8400);
+    t.assert_equal("bounded branch", 8192, tasks[0].decision.branch_save);
+    tasks.clear();
+    llama_tokens v(4096, 1);
+    add(v);
+    v[400] = 2;
+    add(v);
+    v[3656] = 2;
+    add(v);
+    v[3560] = 2;
+    add(v);
+    server_decision_plan_branches(tasks);
+    t.assert_equal("no crossing earlier divergence", 0, tasks[0].decision.branch_save);
+    t.assert_equal("later shared span", 3072, tasks[1].decision.branch_save);
+    t.assert_true("last question reads", tasks[3].decision.branch_read);
+
+    tasks.clear();
+    v.assign(3072, 1);
+    add(v);
+    v[2040] = 2;
+    add(v);
+    v[2056] = 2;
+    add(v);
+    v[2040] = 3;
+    add(v);
+    const auto prefix = server_decision_prefix(tasks);
+    for (auto & task : tasks) {
+        task.decision.prefix_end = prefix;
+    }
+    server_decision_plan_branches(tasks);
+    t.assert_equal("existing group anchor", 0, tasks[1].decision.branch_save);
+    t.assert_equal("do not duplicate group anchor", 0, tasks[0].decision.branch_save);
+
 }
 #endif
 
@@ -1371,6 +1446,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
 #ifdef NVL_PASCAL_H2O
+    t.test("decision_projection",             test_decision_projection);
     t.test("decision_cache",                  test_decision_cache);
     t.test("decision_prefix",                 test_decision_prefix);
 #endif

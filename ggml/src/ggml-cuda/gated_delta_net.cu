@@ -86,8 +86,18 @@ static __global__ void nvl_gdn_prepare_once(const float *   q,
         kv.z *= rep.qk_scale;
         kv.w = ks * kv.w;
         kv.w *= rep.qk_scale;
-        ((float4 *) (qn + (t * HQ + h) * 128))[lane] = qv;
-        ((float4 *) (kn + (t * HQ + h) * 128))[lane] = kv;
+        // 四列递推每 8 个线程组成一组。把每 32 行转成 [8 个线程][4 个值]，
+        // 使线程 l 用一次 float4 读到原始行 l、l+8、l+16、l+24。
+        const int base = (t * HQ + h) * 128;
+        const float q_values[] = { qv.x, qv.y, qv.z, qv.w };
+        const float k_values[] = { kv.x, kv.y, kv.z, kv.w };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int row = 4 * lane + j;
+            const int pos = base + (row / 32) * 32 + (row % 8) * 4 + (row / 8) % 4;
+            qn[pos] = q_values[j];
+            kn[pos] = k_values[j];
+        }
     }
     if (lane == 0) {
         float b       = beta[t * sb2 + h * sb1];
@@ -104,7 +114,7 @@ __attribute__((destructor)) static void nvl_gdn_prep_report() {
 #endif
 
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, bool packed = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
                                      const float * k,
@@ -233,18 +243,39 @@ gated_delta_net_cuda(const float * q,
         // Cache k and q in registers
         float k_reg[rows_per_lane];
         float q_reg[rows_per_lane];
-#pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i = r * lanes_per_col + lane_in_col;
 #ifdef NVL_PASCAL_H2O
-            if constexpr (!prologue && !replay) {
-                k_reg[r] = __ldg(k_t + i);
-                q_reg[r] = __ldg(q_t + i);
-                continue;
+        if constexpr (packed) {
+            static_assert(S_v == 128 && lanes_per_col == 8 && !replay && !prologue && !KDA && !keep_rs_t);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = j * lanes_per_col + lane_in_col;
+                const float4 kr = __ldg(reinterpret_cast<const float4 *>(k_t) + idx);
+                const float4 qr = __ldg(reinterpret_cast<const float4 *>(q_t) + idx);
+                k_reg[4*j + 0] = kr.x;
+                k_reg[4*j + 1] = kr.y;
+                k_reg[4*j + 2] = kr.z;
+                k_reg[4*j + 3] = kr.w;
+                q_reg[4*j + 0] = qr.x;
+                q_reg[4*j + 1] = qr.y;
+                q_reg[4*j + 2] = qr.z;
+                q_reg[4*j + 3] = qr.w;
             }
+        } else
 #endif
-            k_reg[r] = k_t[i];
-            q_reg[r] = q_t[i];
+        {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * lanes_per_col + lane_in_col;
+#ifdef NVL_PASCAL_H2O
+                if constexpr (!prologue && !replay) {
+                    k_reg[r] = __ldg(k_t + i);
+                    q_reg[r] = __ldg(q_t + i);
+                    continue;
+                }
+#endif
+                k_reg[r] = k_t[i];
+                q_reg[r] = q_t[i];
+            }
         }
 
         [[maybe_unused]] float g_log = 0.0f;
@@ -384,7 +415,7 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
-template <bool KDA, bool keep_rs_t, bool replay = false>
+template <bool KDA, bool keep_rs_t, bool replay = false, bool packed = false>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
@@ -445,7 +476,7 @@ static void launch_gated_delta_net(
             break;
         }
         case 128: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, packed>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
@@ -640,7 +671,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
             CUDA_CHECK(cudaGetLastError());
             ++nvl_gdn_prepared_calls;
             nvl_gdn_prepared_tokens += n_tokens;
-            launch_gated_delta_net<false, false, false>(qn.get(), kn.get(), v_d, gn.get(), bn.get(), s_d, dst_d, state_d, S_v,
+            launch_gated_delta_net<false, false, false, true>(qn.get(), kn.get(), v_d, gn.get(), bn.get(), s_d, dst_d, state_d, S_v,
                                                         H, n_tokens, n_seqs, 128, 128 * neqk1, 128 * neqk1 * n_tokens, sv1, sv2,
                                                         sv3, 1, H, H * n_tokens, neqk1, rq3, scale, state_slot_stride, K, rep,
                                                         stream, false);

@@ -15,6 +15,20 @@
 #ifdef NVL_PASCAL_H2O
 #include <memory>
 
+// 使用固定视图以便不同候选数共享图。返回零表示必须保留完整词表。
+inline uint32_t llama_decision_projection_rows(const std::vector<llama_token> & labels) {
+    constexpr uint32_t rows = 128;
+    for (llama_token id : labels) {
+        if (id < 0 || uint32_t(id) >= rows) {
+            return 0;
+        }
+    }
+    return labels.empty() ? 0 : rows;
+}
+
+LLAMA_API int32_t llama_process_decision(llama_context * ctx, llama_batch_ext * batch,
+                                         const std::vector<llama_token> & labels);
+
 // 检查完整注意力位置及同一末位的 GDN 状态。
 LLAMA_API bool llama_decision_head_valid(llama_context * ctx, llama_seq_id seq, int32_t n);
 

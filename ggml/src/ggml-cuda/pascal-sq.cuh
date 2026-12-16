@@ -2,6 +2,8 @@
 
 // Dedicated single-worker sm_61 H2O build. Capture once on the fixed warmup block.
 #include "convert.cuh"
+#include "fusion.cuh"
+#include "unary.cuh"
 
 #include <cstdio>
 #include <map>
@@ -19,21 +21,11 @@ struct nvl_w8_entry {
 
 static std::map<const void *, nvl_w8_entry> nvl_w8_weights;
 static std::mutex                           nvl_w8_lock;
+static unsigned long long nvl_swiglu_calls = 0;
 static unsigned long long nvl_w8_calls = 0, nvl_w8_hits = 0, nvl_w8_bytes = 0, nvl_w8_fallback = 0, nvl_sq_captures = 0;
 
-static __global__ void nvl_w8_quant_rows(const float * input,
-                                         int8_t *      out,
-                                         float *       scales,
-                                         int           K,
-                                         int           R,
-                                         int           stride,
-                                         const float * smooth_inv) {
-    int              row = blockIdx.x, t = threadIdx.x;
-    __shared__ float warp_max[8];
-    float            a = 0.0f;
-    for (int k = t; k < K; k += 256) {
-        a = fmaxf(a, fabsf(input[row * stride + k] * (smooth_inv ? smooth_inv[k] : 1.0f)));
-    }
+static __device__ __forceinline__ float nvl_row_inverse(float a, float * warp_max, float * scales, int row) {
+    int t = threadIdx.x;
 #pragma unroll
     for (int s = 16; s > 0; s >>= 1) {
         a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, s));
@@ -57,6 +49,72 @@ static __global__ void nvl_w8_quant_rows(const float * input,
     if (t == 0) {
         scales[row] = d;
     }
+    return inv;
+}
+
+// 一行对应一个线程块，保留原有 SwiGLU、平滑、最大值和取整顺序。
+// 中间值仅在寄存器中复用，不写出 9216 列的浮点激活。
+static __global__ void nvl_swiglu_quant(const float * gate, const float * up, const float * smooth,
+                                      int8_t * out, float * scales) {
+    constexpr int K = 9216;
+    constexpr int count = K / 256;
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    __shared__ float warp_max[8];
+    float values[count];
+    float a = 0.0f;
+#pragma unroll
+    for (int j = 0; j < count; ++j) {
+        const int k = j * 256 + t;
+        const int pos = row * K + k;
+        const float value = (ggml_cuda_op_silu_single(gate[pos]) * up[pos]) * smooth[k];
+        values[j] = value;
+        a = fmaxf(a, fabsf(value));
+    }
+    const float inv = nvl_row_inverse(a, warp_max, scales, row);
+#pragma unroll
+    for (int j = 0; j < count; ++j) {
+        out[row * K + j * 256 + t] = (int8_t) max(-127, min(127, __float2int_rn(values[j] * inv)));
+    }
+}
+
+// 推理激活按固定行宽暂存在寄存器，避免求最大值后重读输入。
+template<int K>
+static __global__ void nvl_reg_quant(const float * input, int8_t * out, float * scales, int stride,
+                                     const float * smooth) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    __shared__ float warp_max[8];
+    static_assert(K % 256 == 0);
+    float values[K/256];
+    float a = 0.0f;
+#pragma unroll
+    for (int j = 0; j < K/256; ++j) {
+        const int k = t + 256*j;
+        const float v = input[row*stride + k] * smooth[k];
+        values[j] = v;
+        a = fmaxf(a, fabsf(v));
+    }
+    const float inv = nvl_row_inverse(a, warp_max, scales, row);
+#pragma unroll
+    for (int j = 0; j < K/256; ++j) {
+        out[row*K + t + 256*j] = (int8_t) max(-127, min(127, __float2int_rn(values[j]*inv)));
+    }
+}
+
+static __global__ void nvl_w8_quant_rows(const float * input,
+                                         int8_t *      out,
+                                         float *       scales,
+                                         int           K,
+                                         int           R,
+                                         int           stride,
+                                         const float * smooth_inv) {
+    int              row = blockIdx.x, t = threadIdx.x;
+    __shared__ float warp_max[8];
+    float            a = 0.0f;
+    for (int k = t; k < K; k += 256) {
+        a = fmaxf(a, fabsf(input[row * stride + k] * (smooth_inv ? smooth_inv[k] : 1.0f)));
+    }
+    float inv = nvl_row_inverse(a, warp_max, scales, row);
     for (int k = t; k < K; k += 256) {
         out[row * K + k] = (int8_t) max(
             -127, min(127, __float2int_rn(input[row * stride + k] * (smooth_inv ? smooth_inv[k] : 1.0f) * inv)));
@@ -116,7 +174,7 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
                          const ggml_tensor *                   x,
                          const ggml_tensor *                   ids,
                          ggml_tensor *                         out,
-                         const ggml_cuda_mm_fusion_args_host * fusion) {
+                         const ggml_cuda_mm_fusion_args_host * fusion, bool swiglu = false) {
     if (ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 || out->type != GGML_TYPE_F32 || !w->buffer ||
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ids || fusion ||
         (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || x->type != GGML_TYPE_F32 || w->ne[1] < 1024 ||
@@ -137,7 +195,7 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
     std::lock_guard<std::mutex> guard(nvl_w8_lock);
     auto                        it = nvl_w8_weights.find(w->data);
     if (it == nvl_w8_weights.end()) {
-        if (N != 512) {
+        if (swiglu || N != 512) {
             return false;
         }
         nvl_w8_entry e;
@@ -184,7 +242,17 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
     ggml_cuda_pool_alloc<int8_t>  xq(ctx.pool(), size_t(K) * Np);
     ggml_cuda_pool_alloc<float>   xd(ctx.pool(), N);
     ggml_cuda_pool_alloc<int32_t> tmp(ctx.pool(), size_t(M) * Np);
-    nvl_w8_quant_rows<<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), K, N, x->nb[1] / 4, e.inv_s);
+    if (swiglu) {
+        ++nvl_swiglu_calls;
+        nvl_swiglu_quant<<<N, 256, 0, stream>>>((const float *) x->src[0]->data, (const float *) x->src[1]->data,
+                                                e.inv_s, xq.get(), xd.get());
+    } else if (K == 2560) {
+        nvl_reg_quant<2560><<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), x->nb[1]/4, e.inv_s);
+    } else if (K == 4096) {
+        nvl_reg_quant<4096><<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), x->nb[1]/4, e.inv_s);
+    } else {
+        nvl_w8_quant_rows<<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), K, N, x->nb[1] / 4, e.inv_s);
+    }
     CUDA_CHECK(cudaGetLastError());
     auto handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, stream));
@@ -198,6 +266,22 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
         tmp.get(), (float *) out->data, e.d, xd.get(), M, N, Np);
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+bool nvl_pascal_swiglu_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const auto * x = dst->src[1];
+    const auto * w = dst->src[0];
+    if (x->ne[0] != 9216 || w->ne[0] != 9216 || w->ne[1] != 2560 || !ggml_is_contiguous(x) ||
+        !x->src[1] || ggml_get_glu_op(x) != GGML_GLU_OP_SWIGLU || ggml_get_src_scale(dst, 0) ||
+        ggml_get_src_scale(dst, 1)) {
+        return false;
+    }
+    for (const auto * src : { x->src[0], x->src[1] }) {
+        if (src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || !ggml_are_same_shape(src, x)) {
+            return false;
+        }
+    }
+    return nvl_try_w8a8(ctx, w, x, nullptr, dst, nullptr, true);
 }
 
 void nvl_pascal_free_weights(ggml_backend_buffer_t buffer) {
@@ -217,6 +301,7 @@ void nvl_pascal_free_weights(ggml_backend_buffer_t buffer) {
 }
 
 __attribute__((destructor)) static void nvl_w8_report() {
+    fprintf(stderr, "NVL_SWIGLU_QUANT calls=%llu\n", nvl_swiglu_calls);
     fprintf(stderr, "NVL_W8A8_VIEW {\"calls\":%llu,\"hits\":%llu,\"weights\":%llu,\"bytes\":%llu,\"fallback\":%llu}\n",
             nvl_w8_calls, nvl_w8_hits, nvl_sq_captures, nvl_w8_bytes, nvl_w8_fallback);
 }

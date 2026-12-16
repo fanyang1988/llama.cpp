@@ -1875,7 +1875,7 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, uint32_t decision_rows) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1887,7 +1887,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    gparams.decision_rows = decision_rows;
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2211,7 +2212,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+int llama_context::decode(const llama_batch_ext & batch_inp, uint32_t decision_rows) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2288,6 +2289,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+    if (decision_rows && (model.arch != LLM_ARCH_QWEN35 || !model.output ||
+            model.output->ne[1] != n_vocab || decision_rows >= n_vocab || has_samplers || !cparams.causal_attn ||
+            cparams.embeddings || cparams.embeddings_nextn || cparams.training ||
+            cparams.n_seq_max != 1 || n_outputs_all > 1)) {
+        decision_rows = 0;
+    }
 
     if (output_all) {
         // require that all tokens are output
@@ -2460,7 +2468,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, decision_rows);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2519,7 +2527,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const int64_t rows = decision_rows ? decision_rows : n_vocab;
+                GGML_ASSERT(!decision_rows || (n_outputs == 1 && t_logits->ne[0] == rows));
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*rows*sizeof(float));
+                if (decision_rows) {
+                    // 保持原有行跨度。未计算的词表位置不能泄露上一题的分数。
+                    std::fill(logits_out + rows, logits_out + n_vocab, -INFINITY);
+                }
             }
         }
 
@@ -3953,6 +3967,10 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 }
 
 #ifdef NVL_PASCAL_H2O
+int32_t llama_process_decision(llama_context * ctx, llama_batch_ext * batch, const std::vector<llama_token> & labels) {
+    return ctx->decode(*batch, llama_decision_projection_rows(labels));
+}
+
 bool llama_decision_head_valid(llama_context * ctx, llama_seq_id seq, int32_t n) {
     if (!ctx || seq < 0 || (uint32_t) seq >= ctx->n_seq_max() || n <= 0) {
         return false;

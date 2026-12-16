@@ -224,6 +224,8 @@ struct server_task {
         bool                     no_batching = false;
 #ifdef NVL_PASCAL_H2O
         int32_t                  prefix_end = 0; // sequential reuse, independent of parent/child scheduling
+        int32_t                  branch_save = 0; // 后续较浅分叉需要的完整块末
+        bool                     branch_read = false;
         int32_t                  prefix_group = -1; // 同一请求首个任务的编号
 #endif
 

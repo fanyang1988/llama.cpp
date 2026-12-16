@@ -222,4 +222,5 @@ std::string server_decision_escape_special_tokens(const std::string & text);
 
 #ifdef NVL_PASCAL_H2O
 int32_t server_decision_prefix(const std::vector<server_task> & tasks);
+void server_decision_plan_branches(std::vector<server_task> & tasks);
 #endif

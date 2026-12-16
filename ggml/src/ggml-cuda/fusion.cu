@@ -2000,6 +2000,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+#ifdef NVL_PASCAL_H2O
+    if (node->op == GGML_OP_GLU && node->ne[1] >= 128 && i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->src[1] == node &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 })) {
+        const int out = i + 1;
+        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out, 1, nullptr, true) &&
+                nvl_pascal_swiglu_down(*cuda_ctx, cgraph->nodes[out])) {
+            return 1;
+        }
+    }
+#endif
+
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;

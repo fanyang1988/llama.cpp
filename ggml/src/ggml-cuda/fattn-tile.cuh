@@ -1299,6 +1299,18 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
+#ifdef NVL_PASCAL_H2O
+    // 仅对 512 满块将 32×1 调为 16×2，保持总块数。尾块改变并行归约会引起概率漂移。
+    if constexpr (DKQ == 256 && DV == 256 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+        if (ggml_cuda_info().devices[ctx.device].cc == 610 && gqa_ratio == 4 && Q->ne[3] == 1 &&
+                Q->ne[1] == 512 && K->ne[1] >= 2048 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+                mask && mask->ne[2] == 1 && max_bias == 0.0f && !use_logit_softcap) {
+            launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
+            return;
+        }
+    }
+#endif
+
     // On NVIDIA (Pascal and older) the GQA optimizations seem to be detrimental in some cases.
     // However, for DKQ == 576, DV == 512 only the kernel variant with GQA optimizations is implemented.
     const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);

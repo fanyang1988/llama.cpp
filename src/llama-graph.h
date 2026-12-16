@@ -933,6 +933,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    uint32_t decision_rows = 0; // 仅闭集判分使用，零表示完整输出头
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -970,7 +972,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (n_outputs != other.n_outputs) {
+        if (n_outputs != other.n_outputs || decision_rows != other.decision_rows) {
             return false;
         }
 
