@@ -501,7 +501,14 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
-    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__)
+    constexpr bool stage_both = mmq_stage_both_y(type, fallback, __CUDA_ARCH__);
+#else
+    constexpr bool stage_both = false;
+#endif
+    constexpr int y_stride = GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+    int * tile_y_hi = stage_both ? tile_y + y_stride : tile_y;
+    int * tile_x = tile_y_hi + y_stride;
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
@@ -521,36 +528,30 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-        {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+        const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+        const int * by1 = by0 + ncols_y * sz;
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
+        for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+            const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+            tile_y[l] = by0[l];
+            if constexpr (stage_both) {
+                tile_y_hi[l] = by1[l];
             }
         }
-
         __syncthreads();
-
         vec_dot(tile_x, tile_y, sum, 0);
 
-        __syncthreads();
-
-        {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+        // 没有独立空间时，等第一段读完再覆盖。双缓冲时只需循环末的屏障。
+        if constexpr (!stage_both) {
+            __syncthreads();
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
+                const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                tile_y[l] = by1[l];
             }
+            __syncthreads();
         }
-
-        __syncthreads();
-
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
-
+        vec_dot(tile_x, tile_y_hi, sum, MMQ_TILE_NE_K);
         __syncthreads();
     }
 

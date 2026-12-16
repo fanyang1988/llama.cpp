@@ -1300,13 +1300,25 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
 #ifdef NVL_PASCAL_H2O
-    // 仅对 512 满块将 32×1 调为 16×2，保持总块数。尾块改变并行归约会引起概率漂移。
+    // sm_61 上将同一 K/V 头的四个查询头放在一起。满块长上下文继续用双头。
     if constexpr (DKQ == 256 && DV == 256 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
-        if (ggml_cuda_info().devices[ctx.device].cc == 610 && gqa_ratio == 4 && Q->ne[3] == 1 &&
-                Q->ne[1] == 512 && K->ne[1] >= 2048 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
-                mask && mask->ne[2] == 1 && max_bias == 0.0f && !use_logit_softcap) {
-            launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
-            return;
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (cc == 610 && gqa_ratio == 4 && Q->ne[3] == 1 && Q->ne[1] > 16 && Q->ne[1] <= 512 &&
+                K->ne[1] % FATTN_KQ_STRIDE == 0 && mask && mask->ne[2] == 1 &&
+                max_bias == 0.0f && !use_logit_softcap) {
+            if (Q->ne[1] == 512 && K->ne[1] >= 2048) {
+                launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
+                return;
+            }
+            if (!dst->src[4] && !dst->src[5] && mask->ne[3] == 1 && K->ne[3] == 1 &&
+                    K->ne[1] <= 16384 && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+                constexpr int cols = 32;
+                const int warps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, cols, cc) / 32;
+                const int step = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols, cc);
+                auto kernel = flash_attn_tile<DKQ, DV, 8, 4, false, false, type_K, type_V, false>;
+                launch_fattn<DV, 8, 4, half2, half2, 32>(ctx, dst, kernel, warps, 0, step, true, true, false, false, 32);
+                return;
+            }
         }
     }
 #endif

@@ -768,7 +768,7 @@ static __global__ void nvl_mask_tail(const uint4 * mask, int * limits, int64_t s
 }
 #endif
 
-template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
+template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, int split_rows = ncols1>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
@@ -945,7 +945,7 @@ void launch_fattn(
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
 #ifdef NVL_PASCAL_H2O
-    if constexpr (DV == 256 && ncols == 32 && (ncols1 == 32 || ncols1 == 16)) {
+    if constexpr (DV == 256 && ncols == 32 && (ncols1 == 32 || ncols1 == 16 || split_rows == 32)) {
         float mask_bias = 0.0f, softcap = 0.0f;
         memcpy(&mask_bias,    (const float *) KQV->op_params + 1, sizeof(float));
         memcpy(&softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -1050,10 +1050,13 @@ void launch_fattn(
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
+        // 物理网格可以压缩尾块，KV 分片仍由原查询布局确定，保持归约次序。
+        const int split_tiles = split_rows == ncols1 ? ntiles_dst
+            : ((Q->ne[1] + split_rows - 1) / split_rows) * Q->ne[2] * Q->ne[3];
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
+            const int nblocks_total = split_tiles * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 

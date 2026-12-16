@@ -550,7 +550,12 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 
         const float2 ds8f = __half22float2(ds8[i]);
 
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        // 32 个 4 位权重的点积乘 6 位尺度仍小于 2^22。半精度尺度与 6 位尺度的乘积也可由 FP32 精确表示。
+        sumf_d += (ds8f.x * float(sc[i])) * float(sumi_d);
+#else
         sumf_d += ds8f.x * (sc[i] * sumi_d);
+#endif
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
     }
 
@@ -676,7 +681,13 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
             sumi_d.y = ggml_cuda_dp4a(v[2*i+5], u[2*i+5], sumi_d.y); // SIMD dot product
         }
 
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        // 每个 16 项点积乘有符号 8 位尺度不超过 2^23，两项和仍可精确表示。
+        const float pair = float(sc_reg[i0/2])*float(sumi_d.x) + float(sc_reg[i0/2+1])*float(sumi_d.y);
+        sumf_d += d8[i0/4] * pair;
+#else
         sumf_d += d8[i0/4] * (sc_reg[i0/2+0]*sumi_d.x + sc_reg[i0/2+1]*sumi_d.y);
+#endif
     }
 
     return d6 * sumf_d;

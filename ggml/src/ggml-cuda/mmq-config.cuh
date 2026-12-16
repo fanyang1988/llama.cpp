@@ -352,11 +352,24 @@ struct mmq_args {
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
 };
 
+#ifdef NVL_PASCAL_H2O
+// 同一权重块对应两段 Q8_1 激活。主机分配和设备寻址必须使用相同的块数。
+static constexpr __host__ __device__ bool mmq_stage_both_y(ggml_type type, bool fallback, int arch) {
+    return arch == 610 && !fallback && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K);
+}
+#endif
+
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t padded_y = GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+#ifdef NVL_PASCAL_H2O
+    if (mmq_stage_both_y(config.type, config.fallback, ggml_cuda_highest_compiled_arch(cc))) {
+        return nbs_ids + nbs_x + 2*padded_y;
+    }
+#endif
+    return nbs_ids + nbs_x + padded_y;
 }
 
 template <ggml_type type, ggml_prec prec_src1>
