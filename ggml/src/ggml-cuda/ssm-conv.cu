@@ -192,6 +192,47 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     }
 }
 
+#ifdef NVL_PASCAL_H2O
+// 每个线程处理同一通道连续四个 token。后续块只读本轮输入，不会和首块写回历史竞争。
+static __global__ void nvl_ssm_conv_direct(const float * __restrict__ x, const float * __restrict__ w,
+                                          float * history, float * __restrict__ out, int n) {
+    constexpr int channels = 8192;
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int start = blockIdx.y * 4;
+    const float4 wc = reinterpret_cast<const float4 *>(w)[ch];
+    float a = start ? x[(start - 3) * channels + ch] : history[3 * ch];
+    float b = start ? x[(start - 2) * channels + ch] : history[3 * ch + 1];
+    float c = start ? x[(start - 1) * channels + ch] : history[3 * ch + 2];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = start + j;
+        if (t < n) {
+            const float d = x[t * channels + ch];
+            float sum = 0.0f;
+            sum += a * wc.x;
+            sum += b * wc.y;
+            sum += c * wc.z;
+            sum += d * wc.w;
+            out[t * channels + ch] = ggml_cuda_op_silu_single(sum + 0.0f);
+            a = b;
+            b = c;
+            c = d;
+        }
+    }
+    if (start == 0) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            history[3 * ch + j] = x[(n + j - 3) * channels + ch];
+        }
+    }
+}
+
+static unsigned long long nvl_conv_calls = 0, nvl_conv_tokens = 0;
+__attribute__((destructor)) static void nvl_conv_report() {
+    fprintf(stderr, "NVL_LONG_CONV count=%llu tokens=%llu\n", nvl_conv_calls, nvl_conv_tokens);
+}
+#endif
+
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
     const int64_t nc  = conv_w->ne[0];
     const int64_t nr  = silu_dst->ne[0];
@@ -200,6 +241,19 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const int threads = 128;
 
+#ifdef NVL_PASCAL_H2O
+    if (n_t > 32) {
+        GGML_ASSERT(n_t <= 512 && n_s == 1 && nr == 8192 && nc == 4 && args.state == args.store &&
+                    args.state_sc == 3 && args.state_sj == 1 && args.store_sc == 3 && args.store_sj == 1 &&
+                    !args.cols && args.x_st == 8192 && args.n_dst == 3 && silu_dst->nb[1] == nr * sizeof(float));
+        nvl_ssm_conv_direct<<<dim3(nr / threads, (n_t + 3) / 4), threads, 0, ctx.stream()>>>(
+            args.x, (const float *) conv_w->data, args.store, (float *) silu_dst->data, n_t);
+        CUDA_CHECK(cudaGetLastError());
+        ++nvl_conv_calls;
+        nvl_conv_tokens += n_t;
+        return;
+    }
+#endif
     GGML_ASSERT(nc == 4 && n_t <= 32 && nr % threads == 0);
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));

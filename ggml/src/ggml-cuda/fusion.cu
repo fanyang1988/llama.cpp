@@ -1580,8 +1580,16 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
             return 0;
         }
     }
+    // 大块沿 token 切分，首块独占历史窗口。回滚、跨序列和非连续输入仍走通用实现。
+    bool long_block = false;
+#ifdef NVL_PASCAL_H2O
+    long_block = n_t > 32 && n_t <= 512 && S == 1 && C == 8192 &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == 610 && x->nb[1] == C * sizeof(float) &&
+        w->nb[1] == 4 * sizeof(float) && reinterpret_cast<uintptr_t>(w->data) % 16 == 0 &&
+        silu->nb[1] == C * sizeof(float);
+#endif
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && !long_block) || cat->ne[3] != 1 ||
         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
@@ -2001,6 +2009,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
 #ifdef NVL_PASCAL_H2O
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 9216 && node->ne[1] >= 128 && i + 2 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        const int out = i + 2;
+        auto * glu = cgraph->nodes[out];
+        if (ggml_cuda_should_fuse_mul_mat(cgraph->nodes[i + 1], node, glu)) {
+            const int last = i + 3;
+            if (last < cgraph->n_nodes && cgraph->nodes[last]->src[1] == glu &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU,
+                                                       GGML_OP_MUL_MAT }, { last }) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &last, 1, node->src[1], true) &&
+                    nvl_pascal_pair_glu(*cuda_ctx, glu, cgraph->nodes[last])) {
+                return 3;
+            }
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1, node->src[1], true) &&
+                    nvl_pascal_pair_glu(*cuda_ctx, glu)) {
+                return 2;
+            }
+        }
+    }
     if (node->op == GGML_OP_GLU && node->ne[1] >= 128 && i + 1 < cgraph->n_nodes &&
             cgraph->nodes[i + 1]->src[1] == node &&
             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 })) {

@@ -5,6 +5,12 @@
 #include "mmid.cuh"
 #ifdef NVL_PASCAL_H2O
 #include "pascal-sq.cuh"
+#include <atomic>
+
+static std::atomic<unsigned long long> nvl_mmq_56_calls{0};
+__attribute__((destructor)) static void nvl_mmq_report() {
+    fprintf(stderr, "NVL_MMQ_56 calls=%llu\n", nvl_mmq_56_calls.load());
+}
 #endif
 
 #include <climits>
@@ -150,6 +156,15 @@ static int ggml_cuda_mmq_get_J_best(
     int ntiles_J_best = INT_MAX;
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+#ifdef NVL_PASCAL_H2O
+        // 97–112 个 token 使用两个 56 列分块，其余宽度沿用原来的选择。
+        if (J == 56 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
+                ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A &&
+                ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA &&
+                (cc != 610 || ncols < 97 || ncols > 112)) {
+            continue;
+        }
+#endif
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -275,6 +290,11 @@ void ggml_cuda_mul_mat_q(
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
     }
     GGML_ASSERT(J_best > 0);
+#ifdef NVL_PASCAL_H2O
+    if (cc == 610 && J_best == 56 && !ids && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K)) {
+        ++nvl_mmq_56_calls;
+    }
+#endif
 
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.

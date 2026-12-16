@@ -1,6 +1,10 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#ifdef NVL_PASCAL_H2O
+#include <cstring>
+#endif
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -426,8 +430,51 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
-    if (model.layers[il].ssm_beta_alpha_cat) {
-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+    ggml_tensor * ba_weight = model.layers[il].ssm_beta_alpha_cat;
+#ifdef NVL_PASCAL_H2O
+    // 两个 32 行投影共用一次输入量化。只拼原始 Q4_K 行，顺序与模型原生合并权重一致。
+    const auto & layer = model.layers[il];
+    const auto mergeable = [&](const ggml_tensor * w) {
+        return w && w->buffer && w->type == GGML_TYPE_Q4_K && ggml_is_contiguous(w) &&
+               w->ne[0] == 2560 && w->ne[1] == 32 && w->ne[2] == 1 && w->ne[3] == 1 &&
+               !get_input_scale(w) && !get_weight_scale(w) && !prec_policy.prec_acc.count(w) &&
+               !prec_policy.prec_src1.count(w);
+    };
+    if (!ba_weight && n_seqs == 1 && n_seq_tokens >= 33 && n_seq_tokens <= 512 && num_v_heads == 32 &&
+            cur->type == GGML_TYPE_F32 && !hdmd && loras->empty() &&
+            mergeable(layer.ssm_beta) && mergeable(layer.ssm_alpha)) {
+        const auto buft = ggml_backend_buffer_get_type(layer.ssm_beta->buffer);
+        const auto dev  = ggml_backend_buft_get_device(buft);
+        if (dev && buft == ggml_backend_buffer_get_type(layer.ssm_alpha->buffer) &&
+                buft == ggml_backend_dev_buffer_type(dev) &&
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+            // 同一只读设备缓冲区内的两段权重若本就连续，直接建立覆盖两者的临时张量描述。
+            // 绝不让后端补齐写入相邻权重，不对跨缓冲区或倒序的权重构造别名。
+            const auto * b = layer.ssm_beta;
+            const auto * a = layer.ssm_alpha;
+            if (b->data && a->data && b->buffer == a->buffer &&
+                    ggml_backend_buffer_get_usage(b->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    static_cast<const char *>(b->data) + ggml_nbytes(b) == a->data) {
+                ggml_tensor * pair = ggml_new_tensor_2d(ctx0, GGML_TYPE_Q4_K, 2560, 64);
+                if (!pair->data && ggml_backend_buffer_get_alloc_size(b->buffer, pair) == ggml_nbytes(pair) &&
+                        ggml_backend_tensor_alloc(b->buffer, pair, b->data) == GGML_STATUS_SUCCESS) {
+                    ba_weight = pair;
+                }
+            }
+            if (!ba_weight) {
+                ggml_tensor * pair = ggml_concat(ctx0, layer.ssm_beta, layer.ssm_alpha, 3);
+                if (ggml_backend_dev_supports_op(dev, pair)) {
+                    ba_weight = ggml_reshape_2d(ctx0, pair, 2560, 64);
+                }
+            }
+            if (ba_weight) {
+                cb(ba_weight, "ssm_beta_alpha_weight", il);
+            }
+        }
+    }
+#endif
+    if (ba_weight) {
+        ggml_tensor * ba = build_lora_mm(ba_weight, cur);
         cb(ba, "beta_alpha", il);
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,

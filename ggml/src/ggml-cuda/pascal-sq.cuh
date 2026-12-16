@@ -9,6 +9,21 @@
 #include <map>
 #include <mutex>
 
+// 单份 W8 直接写进最终布局。Q4/Q6 原始权重不变，校准后不再做布局转换。
+enum class nvl_w8_layout { linear, blocked, transposed };
+
+static nvl_w8_layout nvl_weight_layout(int K, int M) {
+    if (K == 2560 && (M == 8192 || M == 4096)) {
+        return nvl_w8_layout::blocked;
+    }
+    if ((K == 9216 && M == 2560) || (K == 2560 && M == 9216)) {
+        return nvl_w8_layout::transposed;
+    }
+    return nvl_w8_layout::linear;
+}
+
+static unsigned long long nvl_layout_weights[3] = {}, nvl_blocked_calls = 0, nvl_transposed_calls = 0, nvl_tt_calls = 0;
+
 struct nvl_w8_entry {
     ggml_backend_buffer_t owner   = nullptr;
     int8_t *              q       = nullptr;
@@ -21,7 +36,7 @@ struct nvl_w8_entry {
 
 static std::map<const void *, nvl_w8_entry> nvl_w8_weights;
 static std::mutex                           nvl_w8_lock;
-static unsigned long long nvl_swiglu_calls = 0;
+static unsigned long long nvl_swiglu_calls = 0, nvl_pair_calls = 0;
 static unsigned long long nvl_w8_calls = 0, nvl_w8_hits = 0, nvl_w8_bytes = 0, nvl_w8_fallback = 0, nvl_sq_captures = 0;
 
 static __device__ __forceinline__ float nvl_row_inverse(float a, float * warp_max, float * scales, int row) {
@@ -107,7 +122,8 @@ static __global__ void nvl_w8_quant_rows(const float * input,
                                          int           K,
                                          int           R,
                                          int           stride,
-                                         const float * smooth_inv) {
+                                         const float * smooth_inv,
+                                         nvl_w8_layout layout = nvl_w8_layout::linear) {
     int              row = blockIdx.x, t = threadIdx.x;
     __shared__ float warp_max[8];
     float            a = 0.0f;
@@ -116,7 +132,14 @@ static __global__ void nvl_w8_quant_rows(const float * input,
     }
     float inv = nvl_row_inverse(a, warp_max, scales, row);
     for (int k = t; k < K; k += 256) {
-        out[row * K + k] = (int8_t) max(
+        int index = row * K + k;
+        if (layout == nvl_w8_layout::blocked) {
+            // [M/128][K/4][128][4]，每组四个有符号字节用于一次 DP4A。
+            index = ((row / 128) * (K / 4) + k / 4) * 512 + (row % 128) * 4 + k % 4;
+        } else if (layout == nvl_w8_layout::transposed) {
+            index = k * R + row;
+        }
+        out[index] = (int8_t) max(
             -127, min(127, __float2int_rn(input[row * stride + k] * (smooth_inv ? smooth_inv[k] : 1.0f) * inv)));
     }
 }
@@ -169,6 +192,179 @@ static __global__ void nvl_sq_weight(float * w, const float * is, int K, int M) 
     }
 }
 
+// sm_61：每个线程块处理 128 个通道以及 T 个 token，K 方向每次预取 32 字节。
+// 线性权重在共享内存中转置，分块权重直接向量读取，转置权重在寄存器中重组。
+// 线程块的两个缓冲区交替使用，同一个屏障同时保护上一块的读和下一块的写。
+template<int T, nvl_w8_layout Layout>
+static __global__ __launch_bounds__(256, 2) void nvl_dp4a_rescale(
+        const int8_t * __restrict__ w, const int8_t * __restrict__ x, float * __restrict__ out,
+        const float * __restrict__ wd, const float * __restrict__ xd, int M, int N, int K) {
+    static_assert(T == 96 || T == 112 || T == 128);
+    constexpr int J = T / 16;
+    __shared__ __align__(16) int sw[2][8][132], sx[2][8][T + 4];
+    const int t = threadIdx.x, row = t / 2, q = (t % 2) * 4;
+    const int m0 = blockIdx.y * 128, n0 = blockIdx.x * T;
+    const int u = t % 16, v = t / 16;
+    const bool valid = row < T && n0 + row < N;
+    int acc[8][J] = {};
+    int4 a, b;
+    auto load = [&](int k) {
+        if constexpr (Layout == nvl_w8_layout::blocked) {
+            a = ((const int4 *) w)[(m0 * K + k * 128) / 16 + t];
+        } else if constexpr (Layout == nvl_w8_layout::transposed) {
+            // 同一个 [K][M] 缓冲区可以原样作为 cuBLAS 的转置 B。
+            const int * src = (const int *) (w + (k + (t / 32) * 4) * M + m0 + 4 * (t % 32));
+            const int a0 = src[0], a1 = src[M / 4], a2 = src[2 * M / 4], a3 = src[3 * M / 4];
+            const int lo0 = __byte_perm(a0, a1, 0x5140), hi0 = __byte_perm(a0, a1, 0x7362);
+            const int lo1 = __byte_perm(a2, a3, 0x5140), hi1 = __byte_perm(a2, a3, 0x7362);
+            a = make_int4(__byte_perm(lo0, lo1, 0x5410), __byte_perm(lo0, lo1, 0x7632),
+                          __byte_perm(hi0, hi1, 0x5410), __byte_perm(hi0, hi1, 0x7632));
+        } else {
+            a = *(const int4 *) (w + (m0 + row) * K + k + (t % 2) * 16);
+        }
+        b = valid ? *(const int4 *) (x + (n0 + row) * K + k + (t % 2) * 16) : make_int4(0, 0, 0, 0);
+    };
+    auto stage = [&](int p) {
+        if constexpr (Layout == nvl_w8_layout::linear) {
+            sw[p][q + 0][row] = a.x;
+            sw[p][q + 1][row] = a.y;
+            sw[p][q + 2][row] = a.z;
+            sw[p][q + 3][row] = a.w;
+        } else {
+            *(int4 *) &sw[p][t / 32][4 * (t % 32)] = a;
+        }
+        if (row < T) {
+            sx[p][q + 0][row] = b.x;
+            sx[p][q + 1][row] = b.y;
+            sx[p][q + 2][row] = b.z;
+            sx[p][q + 3][row] = b.w;
+        }
+    };
+    load(0);
+    stage(0);
+    for (int kb = 0; kb < K; kb += 32) {
+        const int p = (kb / 32) & 1;
+        __syncthreads();
+        if (kb + 32 < K) {
+            load(kb + 32);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int4 wa = *(const int4 *) &sw[p][k][u * 4];
+            const int4 wb = *(const int4 *) &sw[p][k][u * 4 + 64];
+            const int4 xa = *(const int4 *) &sx[p][k][v * 4];
+            const int wr[] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+            int xr[J] = { xa.x, xa.y, xa.z, xa.w };
+            if constexpr (T == 128) {
+                const int4 xb = *(const int4 *) &sx[p][k][v * 4 + 64];
+                xr[4] = xb.x;
+                xr[5] = xb.y;
+                xr[6] = xb.z;
+                xr[7] = xb.w;
+            } else {
+                const int2 xb = *(const int2 *) &sx[p][k][v * 2 + 64];
+                xr[4] = xb.x;
+                xr[5] = xb.y;
+                if constexpr (T == 112) {
+                    xr[6] = sx[p][k][v + 96];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[i][j] = __dp4a(wr[i], xr[j], acc[i][j]);
+                }
+            }
+        }
+        if (kb + 32 < K) {
+            stage(p ^ 1);
+        }
+    }
+    // token 内通道连续，保持原有的 INT32 转浮点、权重缩放、激活缩放顺序。
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int n = n0 + (j < 4 || T == 128 ? v * 4 + j % 4 + 64 * (j / 4) :
+                            j < 6 ? 64 + v * 2 + j - 4 : 96 + v);
+        if (n < N) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int m = m0 + u * 4 + i * 64;
+                const float4 d = *(const float4 *) (wd + m);
+                const float scale = xd[n];
+                *(float4 *) (out + n * M + m) = make_float4(
+                    float(acc[4*i + 0][j]) * d.x * scale, float(acc[4*i + 1][j]) * d.y * scale,
+                    float(acc[4*i + 2][j]) * d.z * scale, float(acc[4*i + 3][j]) * d.w * scale);
+            }
+        }
+    }
+}
+
+static unsigned long long nvl_dp96_calls = 0, nvl_dp112_calls = 0;
+
+template<int T, nvl_w8_layout L>
+static void nvl_launch_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
+                            const float * xd, int N) {
+    nvl_dp4a_rescale<T, L><<<dim3((N + T - 1) / T, e.M / 128), 256, 0, stream>>>(e.q, x, out, e.d, xd, e.M, N, e.K);
+    nvl_dp96_calls += T == 96;
+    nvl_dp112_calls += T == 112;
+}
+
+// 只有 blocked 专用布局要求所有宽度走 DP4A。其余布局在非目标宽度继续使用 cuBLAS。
+static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
+                        const float * xd, int N) {
+    const int K = e.K, M = e.M;
+    const auto layout = nvl_weight_layout(K, M);
+    const bool low = N > 128 && N <= 192;
+    const bool mid = N > 256 && N <= 288;
+    const bool wide = (N > 192 && N <= 224) || (N > 288 && N <= 336);
+    if (layout == nvl_w8_layout::blocked) {
+        if (low || mid) {
+            nvl_launch_dp4a<96, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
+        } else if (wide) {
+            nvl_launch_dp4a<112, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
+        } else {
+            nvl_launch_dp4a<128, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
+        }
+        ++nvl_blocked_calls;
+    } else if (reinterpret_cast<uintptr_t>(out) % 16 != 0) {
+        return false;
+    } else if (low && K == 9216 && M == 2560) {
+        nvl_launch_dp4a<96, nvl_w8_layout::transposed>(stream, e, x, out, xd, N);
+        ++nvl_transposed_calls;
+    } else if (((low || mid) && K == 4096 && M == 2560) || (mid && K == 2560 && M == 1024)) {
+        nvl_launch_dp4a<96, nvl_w8_layout::linear>(stream, e, x, out, xd, N);
+    } else {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static void nvl_w8_gemm(cublasHandle_t handle, cudaStream_t stream, const nvl_w8_entry & e,
+                        int8_t * xq, int32_t * tmp, int N, int Np, bool dense = false) {
+    const int M = e.M, K = e.K;
+    const int alpha = 1, beta = 0;
+    if (Np > N) {
+        CUDA_CHECK(cudaMemsetAsync(xq + size_t(K) * N, 0, size_t(K) * (Np - N), stream));
+    }
+    const auto layout = nvl_weight_layout(K, M);
+    GGML_ASSERT(layout != nvl_w8_layout::blocked);
+    const bool tt = layout == nvl_w8_layout::transposed;
+    if (dense) {
+        // 权重按 [K][M] 存放，交换操作数后每个 token 的 M 个结果连续。
+        GGML_ASSERT(tt);
+        CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, M, Np, K, &alpha,
+                                  e.q, CUDA_R_8I, M, xq, CUDA_R_8I, K, &beta, tmp, CUDA_R_32I, M,
+                                  CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+        return;
+    }
+    nvl_tt_calls += tt;
+    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, tt ? CUBLAS_OP_T : CUBLAS_OP_N, Np, M, K, &alpha,
+                              xq, CUDA_R_8I, K, e.q, CUDA_R_8I, tt ? M : K, &beta, tmp, CUDA_R_32I, Np,
+                              CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+}
+
 static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
                          const ggml_tensor *                   w,
                          const ggml_tensor *                   x,
@@ -184,6 +380,9 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
         return false;
     }
     int K = w->ne[0], M = w->ne[1], N = x->ne[1];
+    if (nvl_weight_layout(K, M) == nvl_w8_layout::blocked && reinterpret_cast<uintptr_t>(out->data) % 16 != 0) {
+        return false;
+    }
     GGML_ASSERT(K % 4 == 0 && M % 4 == 0 && int64_t(K) * 127 * 127 < INT32_MAX);
     auto                    stream = ctx.stream();
     cudaStreamCaptureStatus cap;
@@ -227,7 +426,9 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
         nvl_sq_columns<<<dim3((K + 255) / 256, (M + 127) / 128), 256, 0, stream>>>(fw.get(), wm.get(), K, M, K);
         nvl_sq_inverse<<<(K + 255) / 256, 256, 0, stream>>>(e0.amax, wm.get(), e0.inv_s, K);
         nvl_sq_weight<<<(K * M + 255) / 256, 256, 0, stream>>>(fw.get(), e0.inv_s, K, M);
-        nvl_w8_quant_rows<<<M, 256, 0, stream>>>(fw.get(), e0.q, e0.d, K, M, K, nullptr);
+        const auto layout = nvl_weight_layout(K, M);
+        ++nvl_layout_weights[static_cast<int>(layout)];
+        nvl_w8_quant_rows<<<M, 256, 0, stream>>>(fw.get(), e0.q, e0.d, K, M, K, nullptr, layout);
         CUDA_CHECK(cudaGetLastError());
         nvl_w8_bytes += size_t(K) * M + size_t(M) * 4 + size_t(K) * 8;
         fprintf(stderr, "NVL_SQ_PACK {\"name\":\"%s\",\"K\":%d,\"M\":%d,\"calibration_tokens\":%d,\"alpha\":0.5}\n",
@@ -241,30 +442,156 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
     int                           Np = (N + 3) / 4 * 4;
     ggml_cuda_pool_alloc<int8_t>  xq(ctx.pool(), size_t(K) * Np);
     ggml_cuda_pool_alloc<float>   xd(ctx.pool(), N);
-    ggml_cuda_pool_alloc<int32_t> tmp(ctx.pool(), size_t(M) * Np);
     if (swiglu) {
         ++nvl_swiglu_calls;
         nvl_swiglu_quant<<<N, 256, 0, stream>>>((const float *) x->src[0]->data, (const float *) x->src[1]->data,
                                                 e.inv_s, xq.get(), xd.get());
     } else if (K == 2560) {
         nvl_reg_quant<2560><<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), x->nb[1]/4, e.inv_s);
+    } else if (K == 9216) {
+        nvl_reg_quant<9216><<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), x->nb[1]/4, e.inv_s);
     } else if (K == 4096) {
         nvl_reg_quant<4096><<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), x->nb[1]/4, e.inv_s);
     } else {
         nvl_w8_quant_rows<<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), K, N, x->nb[1] / 4, e.inv_s);
     }
     CUDA_CHECK(cudaGetLastError());
+    if (nvl_try_dp4a(stream, e, xq.get(), (float *) out->data, xd.get(), N)) {
+        return true;
+    }
+    ggml_cuda_pool_alloc<int32_t> tmp(ctx.pool(), size_t(M) * Np);
     auto handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, stream));
-    const int alpha = 1, beta = 0;
-    if (Np > N) {
-        CUDA_CHECK(cudaMemsetAsync(xq.get() + size_t(K) * N, 0, size_t(K) * (Np - N), stream));
-    }
-    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, Np, M, K, &alpha, xq.get(), CUDA_R_8I, K, e.q,
-                              CUDA_R_8I, K, &beta, tmp.get(), CUDA_R_32I, Np, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+    nvl_w8_gemm(handle, stream, e, xq.get(), tmp.get(), N, Np);
     nvl_w8_rescale_transpose<<<dim3((N + 31) / 32, (M + 31) / 32), dim3(32, 8), 0, stream>>>(
         tmp.get(), (float *) out->data, e.d, xd.get(), M, N, Np);
     CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+// 两次 GEMM 保留原来的整数输出布局。合并缩放、转置与 SwiGLU，只写一份浮点激活。
+static __global__ void nvl_pair_output(const int32_t * gate, const int32_t * up, const float * gd, const float * ud,
+                                       const float * gx, const float * ux, float * out, int n, int ld) {
+    __shared__ float tile[32][33];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int col = blockIdx.x * 32 + tx;
+#pragma unroll
+    for (int j = ty; j < 32; j += 8) {
+        const int k = blockIdx.y * 32 + j;
+        if (col < n) {
+            const float a = float(gate[k * ld + col]) * gd[k] * gx[col];
+            const float b = float(up[k * ld + col]) * ud[k] * ux[col];
+            tile[j][tx] = ggml_cuda_op_silu_single(a) * b;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = ty; j < 32; j += 8) {
+        const int row = blockIdx.x * 32 + j;
+        if (row < n) {
+            out[row * 9216 + blockIdx.y * 32 + tx] = tile[tx][j];
+        }
+    }
+}
+
+// gate/up 的 INT32 累加值直接缩放、激活、平滑并量化为 down 的 A8 输入。
+static __global__ void nvl_pair_quant(const int32_t * gate, const int32_t * up, const float * gd, const float * ud,
+                                      const float * gx, const float * ux, const float * smooth,
+                                      int8_t * out, float * scales) {
+    constexpr int K = 9216;
+    __shared__ float warp_max[8];
+    const int row = blockIdx.x, t = threadIdx.x;
+    float a = 0.0f, values[K/256];
+#pragma unroll
+    for (int j = 0; j < K/256; ++j) {
+        const int k = t + j*256;
+        const float x = float(gate[row*K + k]) * gd[k] * gx[row];
+        const float y = float(up[row*K + k]) * ud[k] * ux[row];
+        const float v = (ggml_cuda_op_silu_single(x) * y) * smooth[k];
+        values[j] = v;
+        a = fmaxf(a, fabsf(v));
+    }
+    const float inv = nvl_row_inverse(a, warp_max, scales, row);
+#pragma unroll
+    for (int j = 0; j < K/256; ++j) {
+        out[row*K + t + j*256] = (int8_t) max(-127, min(127, __float2int_rn(values[j]*inv)));
+    }
+}
+
+static unsigned long long nvl_pair_down_calls = 0;
+
+bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggml_tensor * down) {
+    const auto * x = glu->src[0]->src[1];
+    if (ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+        x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != 2560 || x->ne[1] < 128 ||
+        x->ne[1] > 512 || x->ne[2] != 1 || x->ne[3] != 1 || glu->ne[0] != 9216 || glu->ne[1] != x->ne[1]) {
+        return false;
+    }
+    const auto stream = ctx.stream();
+    cudaStreamCaptureStatus cap;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+    if (cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+
+    // 必须先确认两份 SQ 权重均已就绪。校准和首次打包仍走原路径。
+    std::lock_guard<std::mutex> guard(nvl_w8_lock);
+    if (down && (down->src[1] != glu || !ggml_are_same_shape(down, x))) {
+        return false;
+    }
+    const nvl_w8_entry * weights[3];
+    for (int j = 0; j < (down ? 3 : 2); ++j) {
+        const auto * mm = j == 2 ? down : glu->src[j];
+        const int K = j == 2 ? 9216 : 2560, M = j == 2 ? 2560 : 9216;
+        const auto * w  = mm->src[0];
+        const auto   it = nvl_w8_weights.find(w->data);
+        if (!w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || !ggml_is_contiguous(w) ||
+            w->ne[0] != K || w->ne[1] != M || w->ne[2] != 1 || w->ne[3] != 1 ||
+            mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || !ggml_are_same_shape(mm, j == 2 ? x : glu) ||
+            ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || it == nvl_w8_weights.end() ||
+            it->second.owner != w->buffer || !it->second.q || it->second.K != K || it->second.M != M) {
+            return false;
+        }
+        weights[j] = &it->second;
+    }
+    const int n = x->ne[1], ld = (n + 3) / 4 * 4;
+    ggml_cuda_pool_alloc<int8_t>  a(ctx.pool(), ld * (down ? 9216 : 2560));
+    ggml_cuda_pool_alloc<float>   scales(ctx.pool(), (down ? 3 : 2) * n);
+    ggml_cuda_pool_alloc<int32_t> acc(ctx.pool(), 2 * ld * 9216);
+    auto handle = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(handle, stream));
+    // 两份权重的平滑系数不同，只复用临时存储。最后一次读取输入后才写回 glu。
+    for (int j = 0; j < 2; ++j) {
+        nvl_reg_quant<2560><<<n, 256, 0, stream>>>((const float *) x->data, a.get(), scales.get() + j * n,
+                                                   2560, weights[j]->inv_s);
+        CUDA_CHECK(cudaGetLastError());
+        nvl_w8_gemm(handle, stream, *weights[j], a.get(), acc.get() + j * ld * 9216, n, ld, down != nullptr);
+    }
+    if (down) {
+        auto * xd = scales.get() + 2*n;
+        auto * dst = (float *) down->data;
+        const auto & w = *weights[2];
+        nvl_pair_quant<<<n, 256, 0, stream>>>(acc.get(), acc.get() + ld * 9216, weights[0]->d, weights[1]->d,
+                                              scales.get(), scales.get() + n, w.inv_s, a.get(), xd);
+        CUDA_CHECK(cudaGetLastError());
+        // 两组累加值已读完，同一条流复用它们的缓冲区。
+        if (!nvl_try_dp4a(stream, w, a.get(), dst, xd, n)) {
+            nvl_w8_gemm(handle, stream, w, a.get(), acc.get(), n, ld);
+            nvl_w8_rescale_transpose<<<dim3((n + 31) / 32, 80), dim3(32, 8), 0, stream>>>(
+                acc.get(), dst, w.d, xd, 2560, n, ld);
+        }
+        ++nvl_pair_down_calls;
+    } else {
+        nvl_pair_output<<<dim3((n + 31) / 32, 9216 / 32), dim3(32, 8), 0, stream>>>(
+            acc.get(), acc.get() + ld * 9216, weights[0]->d, weights[1]->d, scales.get(), scales.get() + n,
+            (float *) glu->data, n, ld);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    nvl_w8_calls += down ? 3 : 2;
+    nvl_w8_hits  += down ? 3 : 2;
+    ++nvl_pair_calls;
     return true;
 }
 
@@ -301,6 +628,12 @@ void nvl_pascal_free_weights(ggml_backend_buffer_t buffer) {
 }
 
 __attribute__((destructor)) static void nvl_w8_report() {
+    fprintf(stderr, "NVL_W8_LAYOUT linear=%llu blocked=%llu transposed=%llu blocked_dp=%llu transposed_dp=%llu tt=%llu\n",
+            nvl_layout_weights[0], nvl_layout_weights[1], nvl_layout_weights[2], nvl_blocked_calls,
+            nvl_transposed_calls, nvl_tt_calls);
+    fprintf(stderr, "NVL_DP4A n96=%llu n112=%llu\n", nvl_dp96_calls, nvl_dp112_calls);
+    fprintf(stderr, "NVL_PAIR_DOWN calls=%llu\n", nvl_pair_down_calls);
+    fprintf(stderr, "NVL_PAIR_GLU calls=%llu\n", nvl_pair_calls);
     fprintf(stderr, "NVL_SWIGLU_QUANT calls=%llu\n", nvl_swiglu_calls);
     fprintf(stderr, "NVL_W8A8_VIEW {\"calls\":%llu,\"hits\":%llu,\"weights\":%llu,\"bytes\":%llu,\"fallback\":%llu}\n",
             nvl_w8_calls, nvl_w8_hits, nvl_sq_captures, nvl_w8_bytes, nvl_w8_fallback);
