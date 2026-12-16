@@ -1,10 +1,12 @@
 #pragma once
 
 // Dedicated single-worker sm_61 H2O build. Capture once on the fixed warmup block.
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "fusion.cuh"
 #include "unary.cuh"
 
+#include <atomic>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -195,11 +197,11 @@ static __global__ void nvl_sq_weight(float * w, const float * is, int K, int M) 
 // sm_61：每个线程块处理 128 个通道以及 T 个 token，K 方向每次预取 32 字节。
 // 线性权重在共享内存中转置，分块权重直接向量读取，转置权重在寄存器中重组。
 // 线程块的两个缓冲区交替使用，同一个屏障同时保护上一块的读和下一块的写。
-template<int T, nvl_w8_layout Layout>
+template<int T, nvl_w8_layout Layout, bool Raw = false>
 static __global__ __launch_bounds__(256, 2) void nvl_dp4a_rescale(
-        const int8_t * __restrict__ w, const int8_t * __restrict__ x, float * __restrict__ out,
+        const int8_t * __restrict__ w, const int8_t * __restrict__ x, std::conditional_t<Raw, int32_t, float> * __restrict__ out,
         const float * __restrict__ wd, const float * __restrict__ xd, int M, int N, int K) {
-    static_assert(T == 96 || T == 112 || T == 128);
+    static_assert(T == 80 || T == 96 || T == 112 || T == 128);
     constexpr int J = T / 16;
     __shared__ __align__(16) int sw[2][8][132], sx[2][8][T + 4];
     const int t = threadIdx.x, row = t / 2, q = (t % 2) * 4;
@@ -262,11 +264,15 @@ static __global__ __launch_bounds__(256, 2) void nvl_dp4a_rescale(
                 xr[6] = xb.z;
                 xr[7] = xb.w;
             } else {
-                const int2 xb = *(const int2 *) &sx[p][k][v * 2 + 64];
-                xr[4] = xb.x;
-                xr[5] = xb.y;
-                if constexpr (T == 112) {
-                    xr[6] = sx[p][k][v + 96];
+                if constexpr (T == 80) {
+                    xr[4] = sx[p][k][64 + v];
+                } else {
+                    const int2 xb = *(const int2 *) &sx[p][k][v * 2 + 64];
+                    xr[4] = xb.x;
+                    xr[5] = xb.y;
+                    if constexpr (T == 112) {
+                        xr[6] = sx[p][k][v + 96];
+                    }
                 }
             }
 #pragma unroll
@@ -285,27 +291,34 @@ static __global__ __launch_bounds__(256, 2) void nvl_dp4a_rescale(
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const int n = n0 + (j < 4 || T == 128 ? v * 4 + j % 4 + 64 * (j / 4) :
-                            j < 6 ? 64 + v * 2 + j - 4 : 96 + v);
+                            T == 80 ? 64 + v : j < 6 ? 64 + v * 2 + j - 4 : 96 + v);
         if (n < N) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int m = m0 + u * 4 + i * 64;
-                const float4 d = *(const float4 *) (wd + m);
-                const float scale = xd[n];
-                *(float4 *) (out + n * M + m) = make_float4(
-                    float(acc[4*i + 0][j]) * d.x * scale, float(acc[4*i + 1][j]) * d.y * scale,
-                    float(acc[4*i + 2][j]) * d.z * scale, float(acc[4*i + 3][j]) * d.w * scale);
+                if constexpr (Raw) {
+                    *(int4 *) (out + n * M + m) = make_int4(acc[4*i][j], acc[4*i + 1][j],
+                                                            acc[4*i + 2][j], acc[4*i + 3][j]);
+                } else {
+                    const float4 d = *(const float4 *) (wd + m);
+                    const float scale = xd[n];
+                    *(float4 *) (out + n * M + m) = make_float4(
+                        float(acc[4*i + 0][j]) * d.x * scale, float(acc[4*i + 1][j]) * d.y * scale,
+                        float(acc[4*i + 2][j]) * d.z * scale, float(acc[4*i + 3][j]) * d.w * scale);
+                }
             }
         }
     }
 }
 
 static unsigned long long nvl_dp96_calls = 0, nvl_dp112_calls = 0;
+static unsigned long long nvl_dp80_calls = 0, nvl_dense80_calls = 0;
 
 template<int T, nvl_w8_layout L>
 static void nvl_launch_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
                             const float * xd, int N) {
     nvl_dp4a_rescale<T, L><<<dim3((N + T - 1) / T, e.M / 128), 256, 0, stream>>>(e.q, x, out, e.d, xd, e.M, N, e.K);
+    nvl_dp80_calls += T == 80;
     nvl_dp96_calls += T == 96;
     nvl_dp112_calls += T == 112;
 }
@@ -319,9 +332,11 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
     const bool mid = N > 256 && N <= 288;
     const bool wide = (N > 192 && N <= 224) || (N > 288 && N <= 336);
     if (layout == nvl_w8_layout::blocked) {
-        if (low || mid) {
+        if ((N > 128 && N <= 160) || (N > 384 && N <= 400)) {
+            nvl_launch_dp4a<80, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
+        } else if (low || mid || (N > 448 && N <= 480) || (M == 4096 && N > 400 && N <= 448)) {
             nvl_launch_dp4a<96, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if (wide) {
+        } else if (wide || (N > 400 && N <= 448)) {
             nvl_launch_dp4a<112, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
         } else {
             nvl_launch_dp4a<128, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
@@ -345,6 +360,14 @@ static void nvl_w8_gemm(cublasHandle_t handle, cudaStream_t stream, const nvl_w8
                         int8_t * xq, int32_t * tmp, int N, int Np, bool dense = false) {
     const int M = e.M, K = e.K;
     const int alpha = 1, beta = 0;
+    // 129–160 个 token 刚跨过 cuBLAS 的 128 列边界，两块 80 列直接生成连续 INT32。
+    if (dense && K == 2560 && M == 9216 && N > 128 && N <= 160) {
+        nvl_dp4a_rescale<80, nvl_w8_layout::transposed, true><<<dim3(2, 72), 256, 0, stream>>>(
+            e.q, xq, tmp, nullptr, nullptr, M, N, K);
+        CUDA_CHECK(cudaGetLastError());
+        ++nvl_dense80_calls;
+        return;
+    }
     if (Np > N) {
         CUDA_CHECK(cudaMemsetAsync(xq + size_t(K) * N, 0, size_t(K) * (Np - N), stream));
     }
@@ -520,7 +543,78 @@ static __global__ void nvl_pair_quant(const int32_t * gate, const int32_t * up, 
 
 static unsigned long long nvl_pair_down_calls = 0;
 
-bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggml_tensor * down) {
+// 沿用 float4 的四项平方和及两级 warp 归约。残差必须写回，下一次残差相加还要读取它。
+template<bool Quantize>
+static __global__ void nvl_add_rms(
+        const float4 * lhs, const float4 * rhs, const float4 * weight, float4 * residual, float4 * dst, float eps,
+        const float4 * gate_s, const float4 * up_s, char4 * act, float * scales) {
+    constexpr int width = 2560 / 4;
+    const int t = threadIdx.x, row = blockIdx.x, pos = row * width + t;
+    __shared__ float sums[32], maxima[2][32];
+
+    float4 v = {};
+    float sum = 0.0f;
+    if (t < width) {
+        const float4 x = lhs[pos], y = rhs[pos];
+        v = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+        residual[pos] = v;
+        sum += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+    sum = block_reduce<block_reduce_method::SUM, 1024>(sum, sums);
+    const float rs = rsqrtf(sum / 2560 + eps);
+    if (t < width) {
+        const float4 w = weight[t];
+        v = make_float4((rs*v.x)*w.x, (rs*v.y)*w.y, (rs*v.z)*w.z, (rs*v.w)*w.w);
+    }
+    if constexpr (!Quantize) {
+        if (t < width) {
+            dst[pos] = v;
+        }
+    } else {
+        // 两路独立平滑并取行最大值。每路保留 cuBLAS 需要的四行对齐空间。
+        const int ld = (gridDim.x + 3) / 4 * 4;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float4 u = {};
+            float mx = 0.0f;
+            if (t < width) {
+                const float4 w = (j ? up_s : gate_s)[t];
+                u = make_float4(v.x*w.x, v.y*w.y, v.z*w.z, v.w*w.w);
+                mx = fmaxf(fmaxf(fabsf(u.x), fabsf(u.y)), fmaxf(fabsf(u.z), fabsf(u.w)));
+            }
+            const float d = block_reduce<block_reduce_method::MAX, 1024>(mx, maxima[j]) / 127.0f;
+            if (t == 0) {
+                scales[j * gridDim.x + row] = d;
+            }
+            if (t < width) {
+                const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+                const auto cvt = [=](float a) { return (int8_t) max(-127, min(127, __float2int_rn(a * inv))); };
+                act[j * ld * width + pos] = make_char4(cvt(u.x), cvt(u.y), cvt(u.z), cvt(u.w));
+            }
+        }
+    }
+}
+
+static std::atomic<unsigned long long> nvl_add_rms_calls{0}, nvl_add_rms_quant_calls{0};
+
+static void nvl_launch_norm(cudaStream_t stream, ggml_tensor * add, ggml_tensor * mul,
+                            const nvl_w8_entry ** weights = nullptr, int8_t * act = nullptr, float * scales = nullptr) {
+    const float eps = ggml_get_op_params_f32(mul->src[0], 0);
+    auto kernel = weights ? nvl_add_rms<true> : nvl_add_rms<false>;
+    kernel<<<add->ne[1], 1024, 0, stream>>>(
+        (const float4 *) add->src[0]->data, (const float4 *) add->src[1]->data,
+        (const float4 *) mul->src[1]->data, (float4 *) add->data, (float4 *) mul->data, eps,
+        weights ? (const float4 *) weights[0]->inv_s : nullptr,
+        weights ? (const float4 *) weights[1]->inv_s : nullptr, (char4 *) act, scales);
+    CUDA_CHECK(cudaGetLastError());
+    (weights ? nvl_add_rms_quant_calls : nvl_add_rms_calls).fetch_add(1, std::memory_order_relaxed);
+}
+
+void nvl_pascal_norm(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * mul) {
+    nvl_launch_norm(ctx.stream(), add, mul);
+}
+
+bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggml_tensor * down, ggml_tensor * add) {
     const auto * x = glu->src[0]->src[1];
     if (ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
@@ -562,12 +656,19 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     ggml_cuda_pool_alloc<int32_t> acc(ctx.pool(), 2 * ld * 9216);
     auto handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, stream));
-    // 两份权重的平滑系数不同，只复用临时存储。最后一次读取输入后才写回 glu。
+    // down 存在时，临时 A8 缓冲区有 9216 列，足够放两份各 2560 列的输入。
+    if (add) {
+        GGML_ASSERT(down);
+        nvl_launch_norm(stream, add, glu->src[0]->src[1], weights, a.get(), scales.get());
+    }
     for (int j = 0; j < 2; ++j) {
-        nvl_reg_quant<2560><<<n, 256, 0, stream>>>((const float *) x->data, a.get(), scales.get() + j * n,
-                                                   2560, weights[j]->inv_s);
-        CUDA_CHECK(cudaGetLastError());
-        nvl_w8_gemm(handle, stream, *weights[j], a.get(), acc.get() + j * ld * 9216, n, ld, down != nullptr);
+        if (!add) {
+            nvl_reg_quant<2560><<<n, 256, 0, stream>>>((const float *) x->data, a.get(), scales.get() + j * n,
+                                                      2560, weights[j]->inv_s);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        int8_t * src = a.get() + (add ? j * ld * 2560 : 0);
+        nvl_w8_gemm(handle, stream, *weights[j], src, acc.get() + j * ld * 9216, n, ld, down != nullptr);
     }
     if (down) {
         auto * xd = scales.get() + 2*n;
@@ -631,7 +732,9 @@ __attribute__((destructor)) static void nvl_w8_report() {
     fprintf(stderr, "NVL_W8_LAYOUT linear=%llu blocked=%llu transposed=%llu blocked_dp=%llu transposed_dp=%llu tt=%llu\n",
             nvl_layout_weights[0], nvl_layout_weights[1], nvl_layout_weights[2], nvl_blocked_calls,
             nvl_transposed_calls, nvl_tt_calls);
+    fprintf(stderr, "NVL_TUNE n80=%llu dense80=%llu\n", nvl_dp80_calls, nvl_dense80_calls);
     fprintf(stderr, "NVL_DP4A n96=%llu n112=%llu\n", nvl_dp96_calls, nvl_dp112_calls);
+    fprintf(stderr, "NVL_NORM calls=%llu quant=%llu\n", nvl_add_rms_calls.load(), nvl_add_rms_quant_calls.load());
     fprintf(stderr, "NVL_PAIR_DOWN calls=%llu\n", nvl_pair_down_calls);
     fprintf(stderr, "NVL_PAIR_GLU calls=%llu\n", nvl_pair_calls);
     fprintf(stderr, "NVL_SWIGLU_QUANT calls=%llu\n", nvl_swiglu_calls);

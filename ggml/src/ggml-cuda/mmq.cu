@@ -7,8 +7,10 @@
 #include "pascal-sq.cuh"
 #include <atomic>
 
+static std::atomic<unsigned long long> nvl_q4_pair_calls{0};
 static std::atomic<unsigned long long> nvl_mmq_56_calls{0};
 __attribute__((destructor)) static void nvl_mmq_report() {
+    fprintf(stderr, "NVL_Q4_PAIR calls=%llu\n", nvl_q4_pair_calls.load());
     fprintf(stderr, "NVL_MMQ_56 calls=%llu\n", nvl_mmq_56_calls.load());
 }
 #endif
@@ -291,6 +293,9 @@ void ggml_cuda_mul_mat_q(
     }
     GGML_ASSERT(J_best > 0);
 #ifdef NVL_PASCAL_H2O
+    if (cc == 610 && gate && src0->type == GGML_TYPE_Q4_K) {
+        nvl_q4_pair_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     if (cc == 610 && J_best == 56 && !ids && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K)) {
         ++nvl_mmq_56_calls;
     }

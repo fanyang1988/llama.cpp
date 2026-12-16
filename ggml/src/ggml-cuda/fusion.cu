@@ -270,7 +270,18 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
+#ifdef NVL_PASCAL_H2O
+    if (ggml_cuda_info().devices[device].cc == 610 && ggml_cuda_highest_compiled_arch(610) == 610 &&
+            up->op == GGML_OP_MUL_MAT && up->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
+            x_up->type == GGML_TYPE_Q4_K && x_up->ne[0] == 2560 && x_up->ne[1] == 9216 &&
+            ggml_is_matrix(x_up) && ggml_is_contiguous(x_up) && y->type == GGML_TYPE_F32 &&
+            ggml_is_matrix(y) && ggml_is_contiguous(y) && glu->type == GGML_TYPE_F32 &&
+            ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && ggml_is_contiguous(glu) &&
+            !ggml_get_src_scale(up, 1) && !ggml_get_src_scale(gate, 1)) {
+        return true;
+    }
+#endif
+    // 其他架构的融合写回依赖 MMA 累加器布局。
     return turing_mma_available(ggml_cuda_info().devices[device].cc);
 }
 
@@ -295,6 +306,11 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
+#ifdef NVL_PASCAL_H2O
+    if (cc == 610 && (y->ne[1] < 33 || y->ne[1] >= 128)) {
+        return false;
+    }
+#endif
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
@@ -2000,6 +2016,60 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+#ifdef NVL_PASCAL_H2O
+// 首个 ADD 也是子图输出。它可以原地写回同一行，不能覆盖相邻行或归一化权重。
+static int nvl_try_add_rms(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    auto ** nodes = graph->nodes + i;
+    auto * add = nodes[0];
+    if (add->ne[0] != 2560 || add->ne[1] < 32 || add->ne[1] > 512 || add->ne[2] != 1 || add->ne[3] != 1 ||
+            ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 ||
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 })) {
+        return 0;
+    }
+    const auto aligned = [](const ggml_tensor * t) {
+        return t && t->data && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+               reinterpret_cast<uintptr_t>(t->data) % 16 == 0;
+    };
+    auto * norm = nodes[1];
+    auto * mul = nodes[2];
+    auto * weight = mul->src[1];
+    if (norm->src[0] != add || mul->src[0] != norm || add->src[2] || mul->src[2] ||
+            !aligned(add) || !aligned(norm) || !aligned(mul) || !aligned(weight) ||
+            weight->ne[0] != 2560 || ggml_nelements(weight) != 2560 || !ggml_are_same_shape(add, mul) ||
+            ggml_cuda_tensors_overlap(add, weight) || ggml_cuda_convert_lookup(ctx, mul, GGML_TYPE_Q8_1)) {
+        return 0;
+    }
+    bool write_mul = !ggml_cuda_tensors_overlap(add, mul) && !ggml_cuda_tensors_overlap(weight, mul);
+    for (auto * input : { add->src[0], add->src[1] }) {
+        if (!aligned(input) || !ggml_are_same_shape(input, add) ||
+                (input->data != add->data && ggml_cuda_tensors_overlap(input, add))) {
+            return 0;
+        }
+        write_mul = write_mul && (input->data == mul->data || !ggml_cuda_tensors_overlap(input, mul));
+    }
+
+    // 中间归一化结果只有两个消费者时直接生成两路 A8，不向 mul 的临时地址写入。
+    if (add->ne[1] >= 128 && ggml_can_fuse_subgraph(graph, i,
+            { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT,
+              GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i, i + 6 })) {
+        auto * gate = nodes[3];
+        auto * up   = nodes[4];
+        auto * glu  = nodes[5];
+        auto * down = nodes[6];
+        if (gate->src[1] == mul && down->src[1] == glu && ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                !ggml_cuda_tensors_overlap(add, down) && !ggml_cuda_tensors_overlap(weight, down) &&
+                nvl_pascal_pair_glu(ctx, glu, down, add)) {
+            return 6;
+        }
+    }
+    if (write_mul) {
+        nvl_pascal_norm(ctx, add, mul);
+        return 2;
+    }
+    return 0;
+}
+#endif
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2009,6 +2079,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
 #ifdef NVL_PASCAL_H2O
+    if (node->op == GGML_OP_ADD) {
+        if (int skip = nvl_try_add_rms(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
     if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 9216 && node->ne[1] >= 128 && i + 2 < cgraph->n_nodes &&
             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
         const int out = i + 2;

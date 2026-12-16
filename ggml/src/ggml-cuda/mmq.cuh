@@ -208,7 +208,11 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             case GGML_TYPE_Q4_K:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_Q4_K_Q8_1_MMQ,
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+                    ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, has_fusion>,
+#else
                     ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, false>,
+#endif
                     ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a<type, J, fallback>);
             case GGML_TYPE_Q5_K:
                 return ggml_cuda_mmq_util_funcs(
@@ -448,6 +452,26 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
         ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, has_fusion, type_dst>(
             sum, ids_dst, dst, y_scale, stride, i_max, j_sup, glu_op, glu_limit, x_scale, gate_scale);
     } else {
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        if constexpr (has_fusion && type == GGML_TYPE_Q4_K && !fallback && prec_src1 == GGML_PREC_Q8) {
+            constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+            constexpr int warps = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / 32;
+            if constexpr (I == 64) {
+                using dst_t = ggml_cuda_float_type_t<type_dst>;
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += warps) {
+                    const int j = j0 + threadIdx.y;
+                    if (j >= j_sup) {
+                        return;
+                    }
+                    const float up = sum[2 * (j0 / warps)];
+                    const float gate = sum[2 * (j0 / warps) + 1];
+                    dst[ids_dst[j] * stride + threadIdx.x] = ggml_cuda_cast<dst_t>(ggml_cuda_op_silu_single(gate) * up);
+                }
+                return;
+            }
+        }
+#endif
         ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1, type_dst>(
             sum, ids_dst, dst, y_scale, stride, i_max, j_sup, glu_op, glu_limit, x_scale, gate_scale);
     }
@@ -597,6 +621,8 @@ static __global__ void mul_mat_q(
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
+#elif defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    constexpr bool fusion_available = type == GGML_TYPE_Q4_K && !fallback && prec_src1 == GGML_PREC_Q8;
 #else
     constexpr bool fusion_available = false;
 #endif // TURING_MMA_AVAILABLE

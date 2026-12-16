@@ -27,7 +27,9 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
 #ifdef NVL_PASCAL_H2O
-bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggml_tensor * down = nullptr);
+void nvl_pascal_norm(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * mul);
+bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu,
+                         ggml_tensor * down = nullptr, ggml_tensor * add = nullptr);
 bool nvl_pascal_swiglu_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif
 

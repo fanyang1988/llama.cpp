@@ -761,6 +761,30 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     int   * x_sc = (int   *) (x_dm + txs.dm);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    // Pascal 的两个累加器对应行 i 和 i+32，前半块读 up，后半块读 gate。
+    // 两边使用相同的 Q8_1 激活，并保留 Q4_K 每组的原始比例和最小值。
+    if constexpr (has_fusion && type == GGML_TYPE_Q4_K && !fallback) {
+        static_assert(I == 64 && nwarps == 8 && MMQ_TILE_NE_K == 32 && MMQ_ITER_K == 256);
+        const auto * up = (const block_q4_K *) x + kbx0;
+        const auto * gate = (const block_q4_K *) x_gate + kbx0;
+        const int lane = threadIdx.x;
+#pragma unroll
+        for (int r = 0; r < 32; r += 8) {
+            const int row = r + threadIdx.y;
+            x_qs[row * (MMQ_TILE_NE_K + 1) + lane] = get_int_b4(up[row * stride].qs, lane);
+            x_qs[(row + 32) * (MMQ_TILE_NE_K + 1) + lane] = get_int_b4(gate[row * stride].qs, lane);
+        }
+        if (threadIdx.y < 2) {
+            const int row = threadIdx.y * 32 + lane;
+            x_dm[row] = (threadIdx.y ? gate : up)[lane * stride].dm;
+        }
+        const int row = threadIdx.y * 8 + lane / 4, ksc = lane % 4;
+        const auto * w = (row < 32 ? up : gate) + (row % 32) * stride;
+        x_sc[row * (MMQ_TILE_NE_K / 8) + row / 8 + ksc] = unpack_scales_q45_K((const int *) w->scales, ksc);
+        return;
+    }
+#endif
     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_K);
     constexpr int nrows = warp_size / threads_per_row;
     const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
