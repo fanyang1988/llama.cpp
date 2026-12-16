@@ -6,6 +6,9 @@
 #include "ggml-cuda/common-fastdiv.cuh"
 
 #include <cstdint>
+#ifdef NVL_PASCAL_H2O
+#include <atomic>
+#endif
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -43,8 +46,82 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
 }
 
 #ifdef NVL_PASCAL_H2O
-// Normalize each token/head once before the four-column recurrence.
-static unsigned long long nvl_gdn_prepared_calls = 0, nvl_gdn_prepared_tokens = 0;
+// H2O 的 32 个 V 头共享 16 个 Q/K 头。每次读取的 Q、K 向量复用于四列独立递推。
+// 只用于已重排的单序列预填充，不接管回放或多状态快照。
+static __global__ __launch_bounds__(128, 2) void nvl_gated_delta_net_x4(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * initial, float * dst, float * state, int n, int sv1, int sv2, float scale) {
+    // 每组 8 个线程沿用原来的 16 项乘加顺序和归约树。每个 warp 同时处理 4 组四列。
+    const int h = blockIdx.x, lane = threadIdx.x % 8;
+    const int col = (blockIdx.z * 4 + threadIdx.y) * 16 + threadIdx.x / 8;
+    float s[4][16];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s[j][r] = initial[(h * 128 + col + 4 * j) * 128 + r * 8 + lane];
+        }
+    }
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        const int off = (t * 16 + h % 16) * 32 + lane;
+        float kv[16], qv[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 a = __ldg((const float4 *) k + off + 8 * i);
+            const float4 b = __ldg((const float4 *) q + off + 8 * i);
+            kv[4 * i + 0] = a.x;
+            kv[4 * i + 1] = a.y;
+            kv[4 * i + 2] = a.z;
+            kv[4 * i + 3] = a.w;
+            qv[4 * i + 0] = b.x;
+            qv[4 * i + 1] = b.y;
+            qv[4 * i + 2] = b.z;
+            qv[4 * i + 3] = b.w;
+        }
+        const float decay = expf(g[t * 32 + h]), b = beta[t * 32 + h];
+        float partial[4] = {};
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                partial[j] += s[j][r] * kv[r];
+            }
+        }
+        float delta[4], out[4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            delta[j] = (v[t * sv2 + h * sv1 + col + 4 * j] - decay * warp_reduce_sum<8>(partial[j])) * b;
+        }
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s[j][r] = decay * s[j][r] + kv[r] * delta[j];
+                out[j] += s[j][r] * qv[r];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float y = warp_reduce_sum<8, true>(out[j]);
+            if (lane == 0) {
+                dst[(t * 32 + h) * 128 + col + 4 * j] = y * scale;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            state[(h * 128 + col + 4 * j) * 128 + r * 8 + lane] = s[j][r];
+        }
+    }
+}
+
+// 计数器跨 CUDA 上下文共享，不参与内核间同步。
+static std::atomic<unsigned long long> nvl_gdn_x4_calls{0};
+static std::atomic<unsigned long long> nvl_gdn_prepared_calls{0};
+static std::atomic<unsigned long long> nvl_gdn_prepared_tokens{0};
 
 static __global__ void nvl_gdn_prepare_once(const float *   q,
                                             const float *   k,
@@ -108,8 +185,11 @@ static __global__ void nvl_gdn_prepare_once(const float *   q,
 }
 
 __attribute__((destructor)) static void nvl_gdn_prep_report() {
-    fprintf(stderr, "NVL_GDN_PREP {\"calls\":%llu,\"tokens\":%llu,\"cols_per_warp\":4}\n", nvl_gdn_prepared_calls,
-            nvl_gdn_prepared_tokens);
+    const auto calls = nvl_gdn_prepared_calls.load(std::memory_order_relaxed);
+    const auto tokens = nvl_gdn_prepared_tokens.load(std::memory_order_relaxed);
+    const auto x4 = nvl_gdn_x4_calls.load(std::memory_order_relaxed);
+    fprintf(stderr, "NVL_GDN_PREP {\"calls\":%llu,\"tokens\":%llu,\"cols_per_warp\":%d,\"x4_calls\":%llu}\n",
+            calls, tokens, x4 == 0 ? 4 : (x4 == calls ? 16 : 0), x4);
 }
 #endif
 
@@ -669,8 +749,15 @@ static void ggml_cuda_op_gated_delta_net_impl(
             nvl_gdn_prepare_once<<<dim3((H + 3) / 4, n_tokens), dim3(32, 4), 0, stream>>>(
                 q_d, k_d, g_d, b_d, qn.get(), kn.get(), gn.get(), bn.get(), H, neqk1, sq1, sq2, sb1, sb2, rep);
             CUDA_CHECK(cudaGetLastError());
-            ++nvl_gdn_prepared_calls;
-            nvl_gdn_prepared_tokens += n_tokens;
+            nvl_gdn_prepared_calls.fetch_add(1, std::memory_order_relaxed);
+            nvl_gdn_prepared_tokens.fetch_add(n_tokens, std::memory_order_relaxed);
+            if (H == 32 && neqk1 == 16 && n_tokens <= 512 && sv1 == 128 && (sv2 == 4096 || sv2 == 8192)) {
+                nvl_gated_delta_net_x4<<<dim3(32, 1, 2), dim3(32, 4), 0, stream>>>(
+                    qn.get(), kn.get(), v_d, gn.get(), bn.get(), s_d, dst_d, state_d, n_tokens, sv1, sv2, scale);
+                CUDA_CHECK(cudaGetLastError());
+                nvl_gdn_x4_calls.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             launch_gated_delta_net<false, false, false, true>(qn.get(), kn.get(), v_d, gn.get(), bn.get(), s_d, dst_d, state_d, S_v,
                                                         H, n_tokens, n_seqs, 128, 128 * neqk1, 128 * neqk1 * n_tokens, sv1, sv2,
                                                         sv3, 1, H, H * n_tokens, neqk1, rq3, scale, state_slot_stride, K, rep,

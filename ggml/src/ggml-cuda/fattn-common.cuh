@@ -742,6 +742,32 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
 
+#ifdef NVL_PASCAL_H2O
+// 逐查询块倒序检查 32 个 KV 位置，仅跳过所有有效查询行都为负无穷的完整片段。
+template<int Rows>
+static __global__ void nvl_mask_tail(const uint4 * mask, int * limits, int64_t stride, int nq, int nk) {
+    const int q = blockIdx.x * Rows + threadIdx.x / 4;
+    const int lane = threadIdx.x % 4;
+    // 即使整行被遮罩，也保留第一片，沿用原内核对空行和归约初值的处理。
+    int end = nk;
+    while (end > 32) {
+        bool used = false;
+        if (q < nq) {
+            const uint4 x = mask[int64_t(q) * stride + (end - 32) / 8 + lane];
+            constexpr unsigned neg_inf = 0xfc00fc00u;
+            used = x.x != neg_inf || x.y != neg_inf || x.z != neg_inf || x.w != neg_inf;
+        }
+        if (__syncthreads_or(used)) {
+            break;
+        }
+        end -= 32;
+    }
+    if (threadIdx.x == 0) {
+        limits[blockIdx.x] = end;
+    }
+}
+#endif
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -918,6 +944,26 @@ void launch_fattn(
     // The scan reads ncols1 mask rows per tile, including the last tile.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+#ifdef NVL_PASCAL_H2O
+    if constexpr (DV == 256 && ncols == 32 && (ncols1 == 32 || ncols1 == 16)) {
+        float mask_bias = 0.0f, softcap = 0.0f;
+        memcpy(&mask_bias,    (const float *) KQV->op_params + 1, sizeof(float));
+        memcpy(&softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (!scan_mask && !stream_k && !bias_indexed && !use_sparse && !kv_rows && !sinks &&
+                mask_bias == 0.0f && softcap == 0.0f && n_kv_cols >= 64 && n_kv_cols <= 16384 &&
+                K->ne[3] == 1 && Q->ne[2] == 4 * K->ne[2] &&
+                ggml_cuda_info().devices[ctx.device].cc == 610 && mask && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+                Q->ne[0] == 256 && Q->ne[3] == 1 && Q->ne[1] >= 64 && Q->ne[1] <= 512 &&
+                K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && n_kv_cols % 32 == 0 &&
+                mask->ne[0] >= n_kv_cols && mask->ne[1] >= Q->ne[1] && mask->nb[0] == 2 &&
+                mask->nb[1] % 16 == 0 && reinterpret_cast<uintptr_t>(mask->data) % 16 == 0 && nbatch_fa == 32) {
+            KV_max.alloc(ntiles_x);
+            nvl_mask_tail<ncols1><<<ntiles_x, ncols1 * 4, 0, main_stream>>>(
+                (const uint4 *) mask->data, KV_max.ptr, mask->nb[1] / 16, Q->ne[1], n_kv_cols);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+#endif
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
