@@ -593,34 +593,33 @@ static void test_decision_cache(testing & t) {
     t.assert_equal("partial match", 40, cache::live_prefix({40, 552}, {40, 552}, 551));
     t.assert_equal("different cuts", 0, cache::live_prefix({40, 112}, {112}, 112));
     t.assert_equal("no previous plan", 0, cache::live_prefix({}, {512}, 512));
-    t.assert_true("group anchor", cache::can_resume(64, 64, 66, {64, 72, 119}));
-    t.assert_true("group token mismatch", !cache::can_resume(64, 64, 63, {64, 72}));
-    t.assert_true("group cut mismatch", !cache::can_resume(64, 64, 64, {40, 64}));
-    t.assert_true("different target", !cache::can_resume(64, 72, 72, {64, 72}));
-    t.assert_true("no prior state", !cache::can_resume(64, 64, 66, {}));
-    cache::cuts long_prefix;
-    cache::extend(long_prefix, 4968);
-    t.assert_true("retain long group boundary", cache::can_retain(4968, 4976, 4975, long_prefix));
-    t.assert_true("reject wrong group boundary", !cache::can_retain(4968, 4976, 4967, long_prefix));
-    t.assert_true("no branch without deeper move", !cache::can_retain(4968, 4968, 4975, long_prefix));
-    cache::extend(long_prefix, 4976);
-    cache::extend(long_prefix, 5082);
-    t.assert_true("resume 4968 from 4976", cache::can_resume(4968, 4968, 4971, long_prefix));
-    t.assert_true("no partial last block", !cache::can_resume(4968, 4968, 4967, long_prefix));
-    t.assert_true("no longer checkpoint", !cache::can_retain(4968, 4976, 4975, long_prefix));
-    t.assert_true("exact block", cache::can_resume(512, 512, 512, {512, 520}));
-    t.assert_true("shifted start", !cache::can_resume(1024, 1024, 1024, {40, 552, 1024}));
-    t.assert_true("split interior", !cache::can_resume(1024, 1024, 1024, {512, 1000, 1024}));
-    t.assert_true("reject missing full block", !cache::can_resume(1536, 1536, 1536, {512, 1536}));
-    t.assert_true("reject malformed start", !cache::can_retain(1024, 1032, 1025, {256, 768, 1024}));
-    t.assert_true("reject partial history", !cache::can_retain(1024, 1032, 1025, {512}));
-    t.assert_true("missing endpoint", !cache::can_resume(1024, 1024, 1024, {512, 1032}));
-    t.assert_true("invalid zero", !cache::can_resume(0, 0, 512, {0, 512}));
+    t.assert_equal("round common prefix down", 656, cache::group_target(663));
+    t.assert_equal("no usable boundary", 0, cache::group_target(7));
+    t.assert_true("group anchor", cache::compatible(64, 64, {64}));
+    t.assert_true("refuse non-aligned earlier cut", !cache::compatible(64, 72, {64}));
+    t.assert_true("no prior state", !cache::compatible(64, 64, {}));
+    t.assert_true("reject deeper checkpoint", !cache::compatible(688, 656, {512, 688}));
+    t.assert_true("reject mismatched history", !cache::compatible(656, 656, {40, 552, 656}));
+    t.assert_true("reuse complete early block", cache::compatible(512, 656, {512}));
+    t.assert_true("retain final partial block", cache::compatible(656, 656, {512, 656}));
+    t.assert_true("shifted start", !cache::compatible(1024, 1024, {40, 552, 1024}));
+    t.assert_true("split interior", !cache::compatible(1024, 1024, {512, 1000, 1024}));
+    t.assert_true("missing full block", !cache::compatible(1536, 1536, {512, 1536}));
+    t.assert_true("missing endpoint", !cache::compatible(1024, 1024, {512, 1032}));
+    t.assert_true("no duplicate endpoint", !cache::compatible(1024, 1024, {512, 1024, 1024}));
+    t.assert_true("invalid zero", !cache::compatible(0, 0, {0}));
     cache::cuts cap;
     cache::extend(cap, 8192);
-    t.assert_true("budget boundary", cache::can_resume(8192, 8192, 8192, cap));
+    t.assert_true("budget boundary", cache::compatible(8192, 8192, cap));
     cache::extend(cap, 8200);
-    t.assert_true("over budget", !cache::can_resume(8200, 8200, 8200, cap));
+    t.assert_true("main checkpoint independent of head budget", cache::compatible(8200, 8200, cap));
+    t.assert_equal("bounded auxiliary state", 8192, cache::branch_end(1024, 9216));
+    t.assert_equal("no auxiliary past budget", 0, cache::branch_end(8200, 9200));
+    t.assert_equal("skip short branch", 0, cache::branch_end(496, 1008));
+    t.assert_equal("minimum branch", 1024, cache::branch_end(512, 1024));
+    t.assert_equal("no partial suffix", 0, cache::branch_end(656, 1167));
+    t.assert_equal("relative block boundary", 1168, cache::branch_end(656, 1168));
+    t.assert_equal("branch before group point", 0, cache::branch_end(2040, 1528));
     cache bank;
     t.assert_true("bounded KV pool", bank.kv_available(1) == 96u*1024*1024);
     t.assert_true("reserve checkpoint space", bank.kv_available(3) == 0);
@@ -704,50 +703,39 @@ static void test_decision_prefix(testing & t) {
     add({5, 2, 3});
     t.assert_equal("unrelated", 0, server_decision_prefix(tasks));
 
-    // 后续分叉以相邻题的真实分词位置为准，较浅的题不能越过当前共享范围。
-    auto plan = [&](size_t outer, size_t inner) {
-        tasks.clear();
-        llama_tokens v(inner + 2, 1);
-        add(v);
-        v[inner] = 2;
-        add(v);
-        v[outer] = 3;
-        add(v);
+    auto plan = [&]() {
+        const auto common = server_decision_prefix(tasks);
+        for (auto & task : tasks) {
+            task.decision.prefix_end = common;
+        }
         server_decision_plan_branches(tasks);
+        return common;
     };
-    plan(1023, 1032);
-    t.assert_equal("below floor", 0, tasks[0].decision.branch_save);
-    t.assert_true("skip short drop", !tasks[2].decision.branch_read);
-    plan(1024, 1032);
-    t.assert_equal("inclusive floor", 1024, tasks[0].decision.branch_save);
-    t.assert_equal("producer can move", 1024, tasks[1].decision.branch_save);
-    t.assert_true("one consumer", tasks[2].decision.branch_read && !tasks[1].decision.branch_read);
-    t.assert_equal("release after consumer", 0, tasks[2].decision.branch_save);
-    // 重用同一批任务重新规划时，旧读者不能残留。
-    tasks[2].tokens = server_tokens(tasks[1].tokens.get_tokens(), false);
-    server_decision_plan_branches(tasks);
-    t.assert_true("replan clears old reader", !tasks[2].decision.branch_read);
-    t.assert_equal("replan clears old save", 0, tasks[0].decision.branch_save);
-    plan(2736, 2744);
-    t.assert_equal("only complete blocks", 2560, tasks[0].decision.branch_save);
-    plan(2736, 2743);
-    t.assert_equal("same eight-token target", 0, tasks[0].decision.branch_save);
-    plan(8264, 8400);
-    t.assert_equal("bounded branch", 8192, tasks[0].decision.branch_save);
     tasks.clear();
-    llama_tokens v(4096, 1);
+    llama_tokens v(3072, 1);
     add(v);
-    v[400] = 2;
+    v[1760] = 2;
     add(v);
-    v[3656] = 2;
+    v[663] = 3;
     add(v);
-    v[3560] = 2;
+    t.assert_equal("shared by all", 663, plan());
+    t.assert_equal("two natural blocks past anchor", 1680, tasks[0].decision.branch_save);
+    t.assert_true("one reader", tasks[1].decision.branch_read && !tasks[2].decision.branch_read);
+    t.assert_equal("no stale producer", 0, tasks.back().decision.branch_save);
+    std::swap(tasks[1], tasks[2]);
+    t.assert_equal("permutation independent", 663, plan());
+    for (const auto & task : tasks) {
+        t.assert_equal("no cross-divergence save", 0, task.decision.branch_save);
+        t.assert_true("no stale reader", !task.decision.branch_read);
+    }
+    tasks.clear();
+    v.assign(1168, 1);
     add(v);
-    server_decision_plan_branches(tasks);
-    t.assert_equal("no crossing earlier divergence", 0, tasks[0].decision.branch_save);
-    t.assert_equal("later shared span", 3072, tasks[1].decision.branch_save);
-    t.assert_true("last question reads", tasks[3].decision.branch_read);
-
+    add(v);
+    v[656] = 2;
+    add(v);
+    t.assert_equal("identical pair and earlier fork", 656, plan());
+    t.assert_equal("last token is never reused", 0, tasks[0].decision.branch_save);
     tasks.clear();
     v.assign(3072, 1);
     add(v);
@@ -757,13 +745,9 @@ static void test_decision_prefix(testing & t) {
     add(v);
     v[2040] = 3;
     add(v);
-    const auto prefix = server_decision_prefix(tasks);
-    for (auto & task : tasks) {
-        task.decision.prefix_end = prefix;
-    }
-    server_decision_plan_branches(tasks);
-    t.assert_equal("existing group anchor", 0, tasks[1].decision.branch_save);
-    t.assert_equal("do not duplicate group anchor", 0, tasks[0].decision.branch_save);
+    t.assert_equal("shallow group", 2040, plan());
+    t.assert_equal("no extra cut for a short extension", 0, tasks[1].decision.branch_save);
+    t.assert_equal("no duplicate anchor", 0, tasks[0].decision.branch_save);
 
 }
 #endif
