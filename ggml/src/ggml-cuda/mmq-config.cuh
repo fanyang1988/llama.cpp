@@ -354,8 +354,10 @@ struct mmq_args {
 
 #ifdef NVL_PASCAL_H2O
 // 同一权重块对应两段 Q8_1 激活。主机分配和设备寻址必须使用相同的块数。
-static constexpr __host__ __device__ bool mmq_stage_both_y(ggml_type type, bool fallback, int arch) {
-    return arch == 610 && !fallback && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K);
+// Q6_K 宽块的权重占用更多共享内存。分两段装载激活，使整块仍能在 sm_61 上启动。
+// 启动侧的共享内存字节数与设备侧的分段方式必须使用同一判断。
+static constexpr __host__ __device__ bool mmq_stage_both_y(ggml_type type, bool fallback, int arch, int J) {
+    return arch == 610 && !fallback && (type == GGML_TYPE_Q4_K || (type == GGML_TYPE_Q6_K && J <= 96));
 }
 #endif
 
@@ -365,7 +367,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     const size_t padded_y = GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 #ifdef NVL_PASCAL_H2O
-    if (mmq_stage_both_y(config.type, config.fallback, ggml_cuda_highest_compiled_arch(cc))) {
+    if (mmq_stage_both_y(config.type, config.fallback, ggml_cuda_highest_compiled_arch(cc), config.J)) {
         return nbs_ids + nbs_x + 2*padded_y;
     }
 #endif

@@ -502,7 +502,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
 #if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__)
-    constexpr bool stage_both = mmq_stage_both_y(type, fallback, __CUDA_ARCH__);
+    constexpr bool stage_both = mmq_stage_both_y(type, fallback, __CUDA_ARCH__, J);
 #else
     constexpr bool stage_both = false;
 #endif

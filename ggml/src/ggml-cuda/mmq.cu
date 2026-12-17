@@ -150,16 +150,28 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
     return GGML_PREC_Q4;
 }
 
+// Pascal 的融合入口已限定为单序列 Q4_K 2560 → 9216。估算与实际派发
+// 必须共用列块上限，120 和 128 列的融合内核会发生寄存器溢出。
+static constexpr int mmq_pascal_gate_max_j(int cc, int64_t ncols) {
+    return cc == 610 && ncols > 64 && ncols < 128 ? 112 : 64;
+}
+
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
-        int * nthreads_best = nullptr) {
+        int * nthreads_best = nullptr, [[maybe_unused]] int max_j = 64) {
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
 #ifdef NVL_PASCAL_H2O
-        // 97–112 个 token 使用两个 56 列分块，其余宽度沿用原来的选择。
+        // 仅对已验证的 Pascal 稠密形状扩大列块，其他路径沿用原上限。
+        if (J > max_j && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
+                ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A &&
+                ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+            break;
+        }
+        // 未能使用宽块时，97–112 列仍可退到两个 56 列块。
         if (J == 56 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
                 ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A &&
                 ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA &&
@@ -289,7 +301,23 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
         }
 
-        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        int max_j = 64;
+#ifdef NVL_PASCAL_H2O
+        // 1024 行投影的网格太小，保持原来的分块。
+        if (cc == 610 && ggml_cuda_highest_compiled_arch(cc) == 610 && !ids && !fallback &&
+                prec_src1 == GGML_PREC_Q8 && ncols_opt > 64 && ncols_opt < 128 &&
+                ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1) {
+            if (src0->type == GGML_TYPE_Q4_K &&
+                    ((ne00 == 2560 && (ne01 == 4096 || ne01 == 8192 || ne01 == 9216)) ||
+                     ((ne00 == 4096 || ne00 == 9216) && ne01 == 2560))) {
+                max_j = gate ? mmq_pascal_gate_max_j(cc, ncols_opt) : (ne01 == 8192 ? 120 : 128);
+            } else if (src0->type == GGML_TYPE_Q6_K && !gate &&
+                    ((ne00 == 2560 && ne01 == 8192) || (ne00 == 9216 && ne01 == 2560))) {
+                max_j = 128;
+            }
+        }
+#endif
+        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best, max_j);
     }
     GGML_ASSERT(J_best > 0);
 #ifdef NVL_PASCAL_H2O
@@ -576,7 +604,8 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     // Same tile width as ggml_cuda_mul_mat_q; the fused kernel has no fallback and writes I/2 output rows per tile.
     const bool      fallback  = false;
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
-    const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1);
+    const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1,
+                                                          nullptr, mmq_pascal_gate_max_j(cc, ncols));
     if (J_best == 0) {
         return false;
     }

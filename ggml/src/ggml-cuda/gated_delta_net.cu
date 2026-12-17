@@ -79,7 +79,7 @@ static __global__ __launch_bounds__(128, 2) void nvl_gated_delta_net_x4(
             qv[4 * i + 2] = b.z;
             qv[4 * i + 3] = b.w;
         }
-        const float decay = expf(g[t * 32 + h]), b = beta[t * 32 + h];
+        const float decay = g[t * 32 + h], b = beta[t * 32 + h];
         float partial[4] = {};
 #pragma unroll
         for (int r = 0; r < 16; ++r) {
@@ -123,7 +123,7 @@ static std::atomic<unsigned long long> nvl_gdn_x4_calls{0};
 static std::atomic<unsigned long long> nvl_gdn_prepared_calls{0};
 static std::atomic<unsigned long long> nvl_gdn_prepared_tokens{0};
 
-static __global__ void nvl_gdn_prepare_once(const float *   q,
+static __global__ void nvl_gdn_prepare_once(bool pre_exp, const float *   q,
                                             const float *   k,
                                             const float *   alpha,
                                             const float *   beta,
@@ -180,7 +180,9 @@ static __global__ void nvl_gdn_prepare_once(const float *   q,
         float b       = beta[t * sb2 + h * sb1];
         bn[t * H + h] = 1.0f / (1.0f + expf(-b));
         float al      = alpha[t * sb2 + h * sb1] + rep.dt[h];
-        gn[t * H + h] = ((al > 20.0f) ? al : log1pf(expf(al))) * rep.a[h];
+        const float decay = ((al > 20.0f) ? al : log1pf(expf(al))) * rep.a[h];
+        // 四列内核只读衰减因子。普通路径继续读取对数值。
+        gn[t * H + h] = pre_exp ? expf(decay) : decay;
     }
 }
 
@@ -746,12 +748,13 @@ static void ggml_cuda_op_gated_delta_net_impl(
             n_tokens >= 32) {
             ggml_cuda_pool_alloc<float> qn(ctx.pool(), 128 * neqk1 * n_tokens), kn(ctx.pool(), 128 * neqk1 * n_tokens),
                 gn(ctx.pool(), H * n_tokens), bn(ctx.pool(), H * n_tokens);
+            const bool x4 = H == 32 && neqk1 == 16 && n_tokens <= 512 && sv1 == 128 && (sv2 == 4096 || sv2 == 8192);
             nvl_gdn_prepare_once<<<dim3((H + 3) / 4, n_tokens), dim3(32, 4), 0, stream>>>(
-                q_d, k_d, g_d, b_d, qn.get(), kn.get(), gn.get(), bn.get(), H, neqk1, sq1, sq2, sb1, sb2, rep);
+                x4, q_d, k_d, g_d, b_d, qn.get(), kn.get(), gn.get(), bn.get(), H, neqk1, sq1, sq2, sb1, sb2, rep);
             CUDA_CHECK(cudaGetLastError());
             nvl_gdn_prepared_calls.fetch_add(1, std::memory_order_relaxed);
             nvl_gdn_prepared_tokens.fetch_add(n_tokens, std::memory_order_relaxed);
-            if (H == 32 && neqk1 == 16 && n_tokens <= 512 && sv1 == 128 && (sv2 == 4096 || sv2 == 8192)) {
+            if (x4) {
                 nvl_gated_delta_net_x4<<<dim3(32, 1, 2), dim3(32, 4), 0, stream>>>(
                     qn.get(), kn.get(), v_d, gn.get(), bn.get(), s_d, dst_d, state_d, n_tokens, sv1, sv2, scale);
                 CUDA_CHECK(cudaGetLastError());
