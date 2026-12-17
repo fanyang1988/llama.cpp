@@ -519,6 +519,27 @@ static void test_decision_projection(testing & t) {
 
 static void test_decision_cache(testing & t) {
     using cache = server_decision_cache;
+    cache::meter meter;
+    meter.begin(100);
+    meter.begin(105);
+    t.assert_equal("first synchronized cut", int64_t(40), meter.checkpoint(140));
+    meter.restored(512, 500, 40);
+    t.assert_equal("exclude recomputed prefix", 472, meter.covered);
+    t.assert_equal("do not double count computed prefix", int64_t(460), meter.avoided_us);
+    meter.begin(600);
+    t.assert_equal("inherit plus suffix", int64_t(550), meter.checkpoint(650));
+    meter.restored(1024, 900, 612);
+    t.assert_equal("include only new range", 884, meter.covered);
+    t.assert_equal("deeper replaces shallower", int64_t(810), meter.avoided_us);
+    meter.restored(40, -1);
+    t.assert_equal("no time for an unmeasured prefix", int64_t(-1), meter.checkpoint(700));
+    meter.overhead_us = 30;
+    meter.begin(701);
+    meter.discard_prefix();
+    meter.begin(800);
+    t.assert_equal("replayed prefix excludes abandoned work", int64_t(80), meter.checkpoint(880));
+    t.assert_equal("replay retains cache overhead", int64_t(30), meter.overhead_us);
+    t.assert_equal("replay does not count failed hit", 0, meter.covered);
     t.assert_equal("aligned full head", 8192, cache::capture(512, 8500, 0));
     t.assert_equal("leave readout", 7680, cache::capture(0, 8192, 0));
     t.assert_equal("relative boundary", 3624, cache::capture(40, 3972, 3830));

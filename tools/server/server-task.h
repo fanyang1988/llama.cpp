@@ -609,6 +609,12 @@ struct server_task_result_decision : server_task_result {
     std::vector<float> scores; // one raw model output per option
 
     int32_t n_tokens;
+#ifdef NVL_PASCAL_H2O
+    int64_t cached_tokens = -1;
+    int64_t avoided_us = 0;
+    int64_t overhead_us = 0;
+    bool cache_time_known = false;
+#endif
 
     virtual json to_json() override;
 };

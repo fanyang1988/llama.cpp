@@ -35,7 +35,7 @@ LLAMA_API bool llama_decision_head_valid(llama_context * ctx, llama_seq_id seq, 
 // 循环状态和注意力 KV 可独立保存，只有同一个内存对象能够读回。
 struct llama_device_snapshot;
 LLAMA_API bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
-                                              std::shared_ptr<llama_device_snapshot> & state);
+                                              std::shared_ptr<llama_device_snapshot> & state, int64_t * ready_us = nullptr);
 LLAMA_API bool llama_recurrent_snapshot_restore(llama_context * ctx, llama_seq_id seq,
                                                  const llama_device_snapshot & state);
 LLAMA_API size_t llama_device_snapshot_bytes(const llama_device_snapshot & state);

@@ -4059,8 +4059,11 @@ static bool restore_device_part(llama_memory_i * memory, llama_seq_id seq, llama
 }
 
 bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id seq,
-                                    std::shared_ptr<llama_device_snapshot> & state) {
+                                    std::shared_ptr<llama_device_snapshot> & state, int64_t * ready_us) {
     ctx->synchronize();
+    if (ready_us) {
+        *ready_us = ggml_time_us();
+    }
     return save_device_part(ctx->get_memory(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state);
 }
 

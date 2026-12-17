@@ -364,6 +364,8 @@ struct server_slot {
     int32_t decision_group = -1;
     std::shared_ptr<const common_prompt_checkpoint> decision_anchor;
     server_decision_cache decision_cache;
+    server_decision_cache::meter cache_meter;
+    int64_t branch_prefix_us = -1;
     server_decision_cache::cuts decision_ends;
 
     // 组内额外持有至多一份循环状态。注意力 KV 只沿用仍在原位的连续前缀。
@@ -380,7 +382,9 @@ struct server_slot {
         const int32_t n = branch_capture;
         branch_capture = 0;
         llama_synchronize(ctx_tgt);
-        const auto start = ggml_time_us();
+        common_time_meas timer(cache_meter.overhead_us);
+        const auto start = timer.t_start_us;
+        branch_prefix_us = cache_meter.checkpoint(start);
         if (llama_decision_head_valid(ctx_tgt, id, n) &&
                 llama_recurrent_snapshot_save(ctx_tgt, id, branch_state)) {
             branch_pos = n;
@@ -399,11 +403,14 @@ struct server_slot {
             return;
         }
         llama_synchronize(ctx_tgt);
-        const auto start = ggml_time_us();
+        common_time_meas timer(cache_meter.overhead_us);
+        const auto start = timer.t_start_us;
+        const auto prefix_us = cache_meter.checkpoint(start);
         const size_t bytes = llama_state_seq_get_size(ctx_tgt, id);
         const bool evict = decision_cache.heads.size() == server_decision_cache::max_heads;
         if (!llama_decision_head_valid(ctx_tgt, id, n) ||
                 !decision_cache.save(task->tokens.get_tokens(), decision_ends, n, bytes, [&](server_decision_cache::head & h) {
+                    h.prefix_us = prefix_us;
                     h.kv_bytes = 0;
                     if (llama_recurrent_snapshot_save(ctx_tgt, id, h.recurrent) &&
                             llama_decision_kv_save(ctx_tgt, id, h.kv, decision_cache.kv_available(checkpoints),
@@ -447,7 +454,8 @@ struct server_slot {
             return 0;
         }
         decision_lookup = false;
-        const auto start = ggml_time_us();
+        common_time_meas timer(cache_meter.overhead_us);
+        const auto start = timer.t_start_us;
         const auto & data = it->data;
         bool live = false;
         bool restored = false;
@@ -483,6 +491,7 @@ struct server_slot {
         for (int32_t i = kept; i < n; ++i) {
             prompt.tokens.push_back(input[i]);
         }
+        cache_meter.restored(n, it->prefix_us, kept);
         heads.splice(heads.begin(), heads, it);
         if (decision_capture <= n) {
             decision_capture = 0;
@@ -493,6 +502,7 @@ struct server_slot {
     }
 
     struct device_entry {
+        int64_t prefix_us = -1;
         std::weak_ptr<const common_prompt_checkpoint> checkpoint;
         std::shared_ptr<llama_device_snapshot> state;
         server_decision_cache::cuts ends;
@@ -514,13 +524,17 @@ struct server_slot {
         if (it->state && !it->state.unique()) {
             it->state.reset();
         }
-        if (!llama_recurrent_snapshot_save(ctx_tgt, id, it->state)) {
+        int64_t ready_us;
+        const bool saved = llama_recurrent_snapshot_save(ctx_tgt, id, it->state, &ready_us);
+        cache_meter.overhead_us += ggml_time_us() - ready_us;
+        it->prefix_us = cache_meter.checkpoint(ready_us);
+        if (!saved) {
             return false;
         }
         it->checkpoint = checkpoint;
         it->ends.assign(decision_ends.begin(), std::upper_bound(decision_ends.begin(), decision_ends.end(), checkpoint->n_tokens));
         if (decision_pin && checkpoint->n_tokens == decision_target) {
-            const bool retained = decision_cache.pin(task->tokens.get_tokens(), it->ends, decision_target, it->state);
+            const bool retained = decision_cache.pin(task->tokens.get_tokens(), it->ends, decision_target, it->state, it->prefix_us);
             SLT_INF(*this, "PASCAL_GDN_PIN tokens=%d retained=%d\n", decision_target, retained);
             decision_pin = false;
         }
@@ -534,15 +548,17 @@ struct server_slot {
             if (e.checkpoint.lock() == checkpoint && e.state) {
                 SLT_INF(*this, "PASCAL_RESTORE index=%zu tokens=%" PRId64 "\n", i, checkpoint->n_tokens);
                 decision_ends = e.ends;
+                common_time_meas timer(cache_meter.overhead_us);
                 if (!llama_recurrent_snapshot_restore(ctx_tgt, id, *e.state)) {
                     return false;
                 }
+                cache_meter.restored(checkpoint->n_tokens, e.prefix_us);
                 // 短单问即将覆盖浅层检查点。提前保留现有循环状态，首次退回即可命中。
                 if (!resume && decision_lookup && decision_ends.size() == 1 &&
                         server_decision_cache::pin_short(checkpoint->n_tokens, task->n_tokens(),
                                                          task->decision.prefix_end, decision_target)) {
                     const bool retained = decision_cache.pin(task->tokens.get_tokens(), decision_ends,
-                                                              checkpoint->n_tokens, e.state);
+                                                              checkpoint->n_tokens, e.state, e.prefix_us);
                     SLT_INF(*this, "PASCAL_EARLY_PIN tokens=%d retained=%d\n", int(checkpoint->n_tokens), retained);
                 }
                 // 组内回退必须让原位 KV 和循环状态同时回到同一个块末。
@@ -604,6 +620,7 @@ struct server_slot {
         prompt.clear();
 #ifdef NVL_PASCAL_H2O
         decision_cache.heads.clear();
+        cache_meter.discard_prefix();
         clear_branch();
         decision_group = -1;
         decision_anchor.reset();
@@ -2746,6 +2763,16 @@ private:
         res->id       = slot.task->id;
         res->index    = slot.task->index;
         res->n_tokens = slot.task->n_tokens();
+#ifdef NVL_PASCAL_H2O
+        // 以实际提交成功的 token 数复核最终命中，不能把 LCP、计划位置或回退前的状态算作命中。
+        const auto & meter = slot.cache_meter;
+        if (slot.stats.n_prompt_cached + slot.stats.n_prompt_processed == uint64_t(res->n_tokens)) {
+            res->cached_tokens = slot.stats.n_prompt_cached;
+            res->overhead_us = meter.overhead_us;
+            res->cache_time_known = res->cached_tokens == 0 || (meter.known && meter.covered == res->cached_tokens);
+            res->avoided_us = res->cached_tokens ? meter.avoided_us : 0;
+        }
+#endif
 
         const auto & decision = slot.task->decision;
 
@@ -4296,6 +4323,7 @@ private:
                             (int32_t) slot.prompt.checkpoints.back()->n_tokens;
                         server_decision_cache::cuts previous_ends;
                         previous_ends.swap(slot.decision_ends);
+                        slot.cache_meter = {};
                         slot.decision_target = 0;
                         // 首个完整块用于 SQ 校准，不能跨请求复用该次预填充的状态。
                         slot.decision_lookup = slot.decision_seen_full_block && slot.task->type == SERVER_TASK_TYPE_DECISION &&
@@ -4669,7 +4697,8 @@ private:
                                 if (plan.branch_read && !n_past && pos > 0 && pos <= slot.decision_target &&
                                         slot.decision_cache.find(input_tokens.get_tokens(), slot.decision_ends, 0, live)
                                             == slot.decision_cache.heads.end()) {
-                                    const auto start = ggml_time_us();
+                                    common_time_meas timer(slot.cache_meter.overhead_us);
+                                    const auto start = timer.t_start_us;
                                     if (llama_recurrent_snapshot_restore(ctx_tgt, slot.id, *slot.branch_state) &&
                                             llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, pos, -1) &&
                                             llama_decision_head_valid(ctx_tgt, slot.id, pos)) {
@@ -4678,6 +4707,7 @@ private:
                                             slot.prompt.tokens.push_back(tokens[j]);
                                         }
                                         n_past = pos;
+                                        slot.cache_meter.restored(pos, slot.branch_prefix_us);
                                         SLT_INF(slot, "PASCAL_BRANCH_HIT tokens=%d us=%" PRId64 "\n",
                                                 pos, ggml_time_us() - start);
                                     } else {
@@ -5193,6 +5223,9 @@ private:
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
 #ifdef NVL_PASCAL_H2O
+            if (batch.slot_batched->task->type == SERVER_TASK_TYPE_DECISION) {
+                batch.slot_batched->cache_meter.begin(t_decode_start);
+            }
             if (batch.view.size() >= 512 && batch.slot_batched->task->type == SERVER_TASK_TYPE_DECISION) {
                 batch.slot_batched->decision_seen_full_block = true;
             }
@@ -7060,7 +7093,7 @@ void server_routes::init_routes() {
         }
 
         json answers = json::object();
-        int32_t n_tokens = 0;
+        int64_t n_tokens = 0;
         size_t i_result = 0;
         size_t i_score  = 0;
         for (const auto & question : questions) {
@@ -7087,13 +7120,45 @@ void server_routes::init_routes() {
             answers[question.id] = decision.format_answer(question, scores, !files.empty());
         }
 
+        json usage = {{"input_tokens", n_tokens}, {"output_tokens", 0}};
+#ifdef NVL_PASCAL_H2O
+        int64_t cached = 0, avoided_us = 0, overhead_us = 0;
+        bool cache_known = !all_results.results.empty(), time_known = true;
+        for (const auto & entry : all_results.results) {
+            const auto * result = dynamic_cast<const server_task_result_decision *>(entry.get());
+            if (!result || result->cached_tokens < 0) {
+                cache_known = false;
+                break;
+            }
+            cached += result->cached_tokens;
+            avoided_us += result->avoided_us;
+            overhead_us += result->overhead_us;
+            time_known &= result->cache_time_known;
+        }
+        if (cache_known && n_tokens > 0 && cached <= n_tokens) {
+            // 单槽按题顺序执行。首题不含本批前序问题带来的复用，单独暴露给调度观测。
+            const auto * first = static_cast<const server_task_result_decision *>(all_results.results.front().get());
+            usage["first_input_tokens"] = first->n_tokens;
+            usage["first_cached_input_tokens"] = first->cached_tokens;
+            usage["cached_input_tokens"] = cached;
+            usage["evaluated_input_tokens"] = n_tokens - cached;
+            usage["cache_overhead_us"] = overhead_us;
+            if (time_known) {
+                usage["cache_saved_us_estimate"] = avoided_us - overhead_us;
+            }
+            const std::string saved = time_known ? string_format("%.3f", (avoided_us - overhead_us) / 1000.0) : "null";
+            SRV_INF("decision_cache task=%d questions=%zu input_tokens=%" PRId64 " cached_input_tokens=%" PRId64
+                    " evaluated_input_tokens=%" PRId64 " cache_hit_rate=%.6f cache_overhead_ms=%.3f cache_saved_ms_estimate=%s\n",
+                    all_results.results.front()->id, questions.size(), n_tokens, cached, n_tokens - cached,
+                    double(cached) / n_tokens, overhead_us / 1000.0, saved.c_str());
+        } else {
+            SRV_WRN("decision_cache questions=%zu cache_hit_rate=null cache_saved_ms_estimate=null\n", questions.size());
+        }
+#endif
         res->ok(json{
             {"model",   meta->model_name},
             {"answers", answers},
-            {"usage",   {
-                {"input_tokens",  n_tokens},
-                {"output_tokens", 0},
-            }},
+            {"usage",   usage},
         });
         return res;
     };

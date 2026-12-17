@@ -21,7 +21,47 @@ struct server_decision_cache {
     static constexpr size_t max_bytes = 320u * 1024 * 1024;
     using cuts = std::vector<int32_t>;
 
+    // 按题计量。已提交的计算只在已有同步点结算，不能把排队或保存快照的时间记作前向计算。
+    struct meter {
+        int64_t pending_since = 0;
+        int64_t computed_us   = 0;
+        int64_t avoided_us    = 0;
+        int64_t overhead_us   = 0;
+        int32_t covered       = 0;
+        bool    known         = true;
+
+        void discard_prefix() {
+            // 恢复失败后从头执行。保留已经付出的缓存开销，丢弃旧前缀的抵扣。
+            pending_since = computed_us = avoided_us = 0;
+            covered = 0;
+            known = true;
+        }
+
+        void begin(int64_t start) {
+            if (!pending_since) {
+                pending_since = start;
+            }
+        }
+
+        int64_t checkpoint(int64_t ready) {
+            if (pending_since) {
+                computed_us += ready - pending_since;
+                pending_since = 0;
+            }
+            return known ? computed_us + avoided_us : -1;
+        }
+
+        void restored(int32_t tokens, int64_t prefix_us, int32_t kept = 0) {
+            // 深头可能覆盖刚算出的浅头。用累计前缀成本扣除已算部分，不能相加。
+            // 已重算到 kept 时，本次仅新增 [kept, tokens) 的复用量。
+            covered = kept ? covered + tokens - kept : tokens;
+            known = prefix_us > 0;
+            avoided_us = known ? prefix_us - computed_us : 0;
+        }
+    };
+
     struct head {
+        int64_t prefix_us = -1;
         llama_tokens tokens;
         cuts ends;
         common_state_data data;
@@ -149,7 +189,7 @@ struct server_decision_cache {
 
     // 短单题发生回退时只借用已经算好的 GDN 状态。长分支被覆盖后必须重新计算。
     bool pin(const llama_tokens & input, const cuts & ends, int32_t n,
-             const std::shared_ptr<llama_device_snapshot> & state) {
+             const std::shared_ptr<llama_device_snapshot> & state, int64_t prefix_us = -1) {
         if (!state || n <= 0 || n >= 512 || n >= (int32_t) input.size() || ends.size() != 1 || ends.front() != n) {
             return false;
         }
@@ -161,6 +201,7 @@ struct server_decision_cache {
         return insert(input, ends, n, [&](head & h) {
             h = {};
             h.recurrent = state;
+            h.prefix_us = prefix_us;
             h.live_only = true;
             return true;
         });
