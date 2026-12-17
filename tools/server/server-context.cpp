@@ -362,7 +362,6 @@ struct server_slot {
     bool decision_pin = false;
     bool decision_seen_full_block = false;
     int32_t decision_group = -1;
-    std::shared_ptr<const common_prompt_checkpoint> decision_anchor;
     server_decision_cache decision_cache;
     server_decision_cache::meter cache_meter;
     int64_t branch_prefix_us = -1;
@@ -539,7 +538,7 @@ struct server_slot {
             return e.checkpoint.expired();
         });
         if (it == device_pool.end()) {
-            if (device_pool.size() >= capacity + (decision_anchor ? 1 : 0)) {
+            if (device_pool.size() >= capacity) {
                 return false;
             }
             device_pool.emplace_back();
@@ -567,7 +566,16 @@ struct server_slot {
         return true;
     }
 
-    bool restore_decision_state(const std::shared_ptr<const common_prompt_checkpoint> & checkpoint, bool resume) {
+    bool matches_group_checkpoint(const std::shared_ptr<const common_prompt_checkpoint> & checkpoint) const {
+        for (const auto & e : device_pool) {
+            if (e.checkpoint.lock() == checkpoint) {
+                return server_decision_cache::compatible(checkpoint->n_tokens, decision_target, e.ends);
+            }
+        }
+        return false;
+    }
+
+    bool restore_decision_state(const std::shared_ptr<const common_prompt_checkpoint> & checkpoint) {
         for (size_t i = 0; i < device_pool.size(); ++i) {
             const auto & e = device_pool[i];
             if (e.checkpoint.lock() == checkpoint && e.state) {
@@ -579,16 +587,14 @@ struct server_slot {
                 }
                 cache_meter.restored(checkpoint->n_tokens, e.prefix_us);
                 // 短单问即将覆盖浅层检查点。提前保留现有循环状态，首次退回即可命中。
-                if (!resume && decision_lookup && decision_ends.size() == 1 &&
+                if (decision_lookup && decision_ends.size() == 1 &&
                         server_decision_cache::pin_short(checkpoint->n_tokens, task->n_tokens(),
                                                          task->decision.prefix_end, decision_target)) {
                     const bool retained = decision_cache.pin(task->tokens.get_tokens(), decision_ends,
                                                               checkpoint->n_tokens, e.state, e.prefix_us);
                     SLT_INF(*this, "PASCAL_EARLY_PIN tokens=%d retained=%d\n", int(checkpoint->n_tokens), retained);
                 }
-                // 组内回退必须让原位 KV 和循环状态同时回到同一个块末。
-                return !resume || (llama_memory_seq_rm(llama_get_memory(ctx_tgt), id, checkpoint->n_tokens, -1) &&
-                                   llama_decision_head_valid(ctx_tgt, id, checkpoint->n_tokens));
+                return true;
             }
         }
         return false;
@@ -648,7 +654,6 @@ struct server_slot {
         cache_meter.discard_prefix();
         clear_branch();
         decision_group = -1;
-        decision_anchor.reset();
         decision_ends.clear();
         decision_lookup = false;
         decision_pin = false;
@@ -3080,13 +3085,7 @@ private:
 
 #ifdef NVL_PASCAL_H2O
         if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
-            bool saved = slot.save_decision_state(ckpt, params_base.n_ctx_checkpoints);
-            if (!saved && slot.decision_anchor) {
-                // 显存不足时让出额外状态，优先保存主检查点。
-                slot.decision_anchor.reset();
-                saved = slot.save_decision_state(ckpt, params_base.n_ctx_checkpoints);
-            }
-            if (!saved) {
+            if (!slot.save_decision_state(ckpt, params_base.n_ctx_checkpoints)) {
                 SLT_WRN(slot, "%s", "PASCAL_SAVE_FAILED: continuing without this checkpoint\n");
                 return;
             }
@@ -3651,7 +3650,6 @@ private:
                         slot->prompt.clear();
 #ifdef NVL_PASCAL_H2O
                         slot->decision_cache.heads.clear();
-                        slot->decision_anchor.reset();
                         slot->clear_branch();
 #endif
                         slot->prompt.tokens = std::move(restored);
@@ -4375,12 +4373,11 @@ private:
                             slot.task->n_tokens_shared == 0 && n_batch % 512 == 0 && n_tokens_prev == 0;
                         slot.decision_capture = 0;
                         slot.decision_pin = false;
-                        const int32_t group = slot.decision_lookup && params_base.n_ctx_checkpoints == 1
+                        const int32_t group = slot.decision_lookup
                             ? slot.task->decision.prefix_group : -1;
                         slot.branch_capture = 0;
                         if (slot.decision_group != group || group < 0) {
                             slot.clear_branch();
-                            slot.decision_anchor.reset();
                         }
                         slot.decision_group = group;
                         if (!slot.decision_lookup) {
@@ -4563,7 +4560,10 @@ private:
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
 #ifdef NVL_PASCAL_H2O
-                            slot.decision_target = 8 * (std::min(n_past, slot.task->n_tokens() - 1) / 8);
+                            // 首题也按整组公共前缀切分，不能由预热或前一题决定分块。
+                            slot.decision_target = slot.decision_group >= 0
+                                ? server_decision_cache::group_target(slot.task->decision.prefix_end)
+                                : 8 * (std::min(n_past, slot.task->n_tokens() - 1) / 8);
 #endif
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
@@ -4623,34 +4623,17 @@ private:
 
 #ifdef NVL_PASCAL_H2O
                                 if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
-                                    const bool resume = slot.decision_anchor && !reuse.ckpt && !reuse.n_past &&
-                                        server_decision_cache::can_resume(slot.decision_anchor->n_tokens,
-                                            slot.decision_target, n_past, previous_ends);
-                                    if (resume) {
-                                        reuse = {slot.decision_target, slot.decision_target, slot.decision_anchor};
+                                    if (slot.decision_group >= 0 && reuse.n_past > 0 &&
+                                            (!reuse.ckpt || !slot.matches_group_checkpoint(reuse.ckpt))) {
+                                        SLT_INF(slot, "PASCAL_GROUP_REPLAY kept=%d target=%d\n", reuse.n_past, slot.decision_target);
+                                        reuse = {};
                                     }
                                     if (reuse.ckpt && (reuse.n_past != reuse.ckpt->n_tokens ||
-                                            !slot.restore_decision_state(reuse.ckpt, resume))) {
+                                            !slot.restore_decision_state(reuse.ckpt))) {
                                         SLT_WRN(slot, "%s", "PASCAL_RESTORE_FAILED: replaying full input\n");
                                         reuse = {};
-                                        if (resume) {
-                                            // 裁尾可能已部分生效。本题禁止再次查找活跃 KV，按原计划重算。
-                                            slot.prompt_clear();
-                                            server_decision_cache::extend(slot.decision_ends, slot.decision_target);
-                                            server_decision_cache::extend(slot.decision_ends, slot.task->n_tokens());
-                                        } else {
-                                            slot.prompt.checkpoints.clear();
-                                            slot.decision_anchor.reset();
-                                        }
-                                    } else if (resume) {
                                         slot.prompt.checkpoints.clear();
-                                        slot.prompt.checkpoints.push_back(std::move(slot.decision_anchor));
-                                        SLT_INF(slot, "PASCAL_ANCHOR_HIT tokens=%d\n", reuse.n_past);
-                                    } else if (slot.decision_group >= 0 && reuse.ckpt &&
-                                               server_decision_cache::can_retain(reuse.n_past, slot.decision_target,
-                                                   slot.task->decision.prefix_end, slot.decision_ends)) {
-                                        // 持有既有快照，避免较深的下一份检查点覆盖组内公共起点。
-                                        slot.decision_anchor = reuse.ckpt;
+                                        slot.decision_ends.clear();
                                     }
                                     SLT_INF(slot, "H2O_CHECKPOINT lcp=%d kept=%d restored=%d target=%d\n",
                                             n_past, reuse.n_past, bool(reuse.ckpt), slot.decision_target);
@@ -4721,7 +4704,15 @@ private:
                             server_decision_cache::extend(slot.decision_ends, slot.decision_target);
                             server_decision_cache::extend(slot.decision_ends, slot.task->n_tokens());
                             slot.decision_capture = server_decision_cache::capture(
-                                slot.decision_target, slot.task->n_tokens(), slot.task->decision.prefix_end);
+                                slot.decision_group >= 0 ? 0 : slot.decision_target,
+                                slot.task->n_tokens(), slot.task->decision.prefix_end);
+                            if (slot.decision_capture <= n_past) {
+                                slot.decision_capture = 0;
+                            }
+                            if (slot.decision_group >= 0) {
+                                SLT_INF(slot, "PASCAL_GROUP id=%d shared=%d target=%d kept=%d\n",
+                                        slot.decision_group, slot.task->decision.prefix_end, slot.decision_target, n_past);
+                            }
                             slot.decision_pin = n_past == 0 && server_decision_cache::pin_short(
                                 slot.decision_target, slot.task->n_tokens(), slot.task->decision.prefix_end, previous_checkpoint);
                             const int32_t live = server_decision_cache::live_prefix(previous_ends, slot.decision_ends, live_common);
@@ -4735,17 +4726,16 @@ private:
                             if (slot.decision_group >= 0) {
                                 const auto & plan = slot.task->decision;
                                 const int32_t pos = slot.branch_pos;
-                                // 优先原有主检查点与独立头。只替代从零重算，不跨过主检查点。
-                                if (plan.branch_read && !n_past && pos > 0 && pos <= slot.decision_target &&
-                                        slot.decision_cache.find(input_tokens.get_tokens(), slot.decision_ends, 0, live)
-                                            == slot.decision_cache.heads.end()) {
+                                // live 已同时核对原位 token 和计算块末。恢复分叉不覆盖主检查点。
+                                if (plan.branch_read && pos > n_past && pos < slot.task->n_tokens() &&
+                                        n_past == slot.decision_target && pos <= live) {
                                     common_time_meas timer(slot.cache_meter.overhead_us);
                                     const auto start = timer.t_start_us;
                                     if (llama_recurrent_snapshot_restore(ctx_tgt, slot.id, *slot.branch_state) &&
                                             llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, pos, -1) &&
                                             llama_decision_head_valid(ctx_tgt, slot.id, pos)) {
                                         const auto & tokens = input_tokens.get_tokens();
-                                        for (int j = 0; j < pos; ++j) {
+                                        for (int j = n_past; j < pos; ++j) {
                                             slot.prompt.tokens.push_back(tokens[j]);
                                         }
                                         n_past = pos;
@@ -4761,11 +4751,11 @@ private:
                                 } else if (plan.branch_read) {
                                     SLT_INF(slot, "PASCAL_BRANCH_MISS pos=%d kept=%d live=%d\n", pos, n_past, live);
                                 }
-                                if (slot.branch_pos > plan.branch_save) {
+                                if (slot.branch_pos != plan.branch_save) {
                                     slot.clear_branch();
                                 }
                                 if (slot.decision_group >= 0 && !slot.branch_state && plan.branch_save > n_past &&
-                                        server_decision_cache::cold_prefix(plan.branch_save, slot.decision_ends)) {
+                                        std::binary_search(slot.decision_ends.begin(), slot.decision_ends.end(), plan.branch_save)) {
                                     slot.branch_capture = plan.branch_save;
                                 }
                             }
@@ -5254,7 +5244,6 @@ private:
                 slot.decision_pin = false;
                 slot.decision_capture = 0;
                 slot.clear_branch();
-                slot.decision_anchor.reset();
                 slot.decision_ends.clear();
 #endif
             }

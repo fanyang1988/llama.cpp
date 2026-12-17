@@ -1,4 +1,7 @@
 #include "server-decision.h"
+#ifdef NVL_PASCAL_H2O
+#include "server-decision-cache.h"
+#endif
 
 #include "chat-auto-parser.h"
 #include "../../src/llama-ext.h" // staging API: llama_pool_span_type
@@ -2008,30 +2011,20 @@ std::vector<server_task> server_decision_group_tasks(std::vector<server_task> &&
 }
 
 #ifdef NVL_PASCAL_H2O
-// 从后向前传递最近一次退回的需求。只使用同一请求已分词的输入，不依赖执行结果。
+// 每题都从同一主检查点分叉。只为下一个读者保存更深的完整块。
 void server_decision_plan_branches(std::vector<server_task> & tasks) {
-    int32_t next = 0;
-    int32_t pending = 0;
-    int32_t shallow = 0;
-    for (size_t i = tasks.size(); i-- > 0;) {
-        auto & task = tasks[i];
-        // 逆序遍历时，本题的读取标记将由前一题重新确定。
+    for (auto & task : tasks) {
+        task.decision.branch_save = 0;
         task.decision.branch_read = false;
-        const int32_t target = i ? int32_t(std::min(task.tokens.size() - 1,
-            task.tokens.get_common_prefix(tasks[i - 1].tokens))) / 8 * 8 : 0;
-        if (next < target && next >= 1024) {
-            tasks[i + 1].decision.branch_read = true;
-            shallow = next;
-            pending = std::min(next, 8192) / 512 * 512;
-        }
-        // 只有在所有中间题都保留该原文前缀时，原位 KV 才有后续读者。
-        pending = std::min(pending, next / 512 * 512);
-        // 组公共起点已是本题主目标，之后再退到这里可直接用原有长回退。
-        if (target == shallow && target == task.decision.prefix_end / 8 * 8) {
-            pending = 0;
-        }
-        task.decision.branch_save = pending >= 1024 ? pending : 0;
-        next = target;
+    }
+    for (size_t i = 1; i < tasks.size(); ++i) {
+        auto & prev = tasks[i - 1];
+        auto & next = tasks[i];
+        const int32_t target = server_decision_cache::group_target(prev.decision.prefix_end);
+        const size_t common = std::min({prev.tokens.get_common_prefix(next.tokens),
+                                        prev.tokens.size() - 1, next.tokens.size() - 1});
+        prev.decision.branch_save = server_decision_cache::branch_end(target, common);
+        next.decision.branch_read = prev.decision.branch_save > 0;
     }
 }
 
