@@ -396,7 +396,7 @@ struct server_slot {
         }
     }
 
-    void save_head(int checkpoints) {
+    void save_head(int checkpoints, bool single_slot) {
         const int32_t n = prompt.n_tokens();
         if (!decision_cache.can_admit(n)) {
             SLT_INF(*this, "PASCAL_HEAD_SKIP tokens=%d reason=long_heads\n", n);
@@ -408,15 +408,29 @@ struct server_slot {
         const auto prefix_us = cache_meter.checkpoint(start);
         const size_t bytes = llama_state_seq_get_size(ctx_tgt, id);
         const bool evict = decision_cache.heads.size() == server_decision_cache::max_heads;
+        size_t budget = 0;
         if (!llama_decision_head_valid(ctx_tgt, id, n) ||
                 !decision_cache.save(task->tokens.get_tokens(), decision_ends, n, bytes, [&](server_decision_cache::head & h) {
                     h.prefix_us = prefix_us;
+                    const size_t recycled = h.kv_bytes;
                     h.kv_bytes = 0;
-                    if (llama_recurrent_snapshot_save(ctx_tgt, id, h.recurrent) &&
-                            llama_decision_kv_save(ctx_tgt, id, h.kv, decision_cache.kv_available(checkpoints),
-                                                   h.data.data(), h.data.size(), h.host_bytes)) {
-                        h.kv_bytes = h.kv ? llama_device_snapshot_bytes(*h.kv) : 0;
-                        return bytes;
+                    if (llama_recurrent_snapshot_save(ctx_tgt, id, h.recurrent)) {
+                        budget = decision_cache.kv_available(checkpoints);
+                        // 在当前循环状态落位后取实际设备余量。临时锚点会扩大
+                        // device_pool，不能据此误判为多主检查点配置。
+                        const auto * model = llama_get_model(ctx_tgt);
+                        if (single_slot && n_ctx <= 16384 && llama_model_n_devices(model) == 1) {
+                            auto * dev = llama_model_get_device(model, 0);
+                            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                                size_t available = 0, total = 0;
+                                ggml_backend_dev_memory(dev, &available, &total);
+                                budget = decision_cache.kv_available_single(total, available, recycled);
+                            }
+                        }
+                        if (llama_decision_kv_save(ctx_tgt, id, h.kv, budget, h.data.data(), h.data.size(), h.host_bytes)) {
+                            h.kv_bytes = h.kv ? llama_device_snapshot_bytes(*h.kv) : 0;
+                            return bytes;
+                        }
                     }
                     // 设备缓冲分配失败时，继续保留原有完整主机快照。
                     h.kv.reset();
@@ -441,8 +455,8 @@ struct server_slot {
             }
         }
         const size_t gpu_bytes = h.kv_bytes + (h.recurrent ? llama_device_snapshot_bytes(*h.recurrent) : 0);
-        SLT_INF(*this, "PASCAL_HEAD_SAVE tokens=%d bytes=%zu heads=%zu evict=%d us=%" PRId64 " gpu_bytes=%zu\n",
-                n, h.host_bytes, decision_cache.heads.size(), evict, ggml_time_us() - start, gpu_bytes);
+        SLT_INF(*this, "PASCAL_HEAD_SAVE tokens=%d bytes=%zu heads=%zu evict=%d us=%" PRId64 " gpu_bytes=%zu kv_budget=%zu\n",
+                n, h.host_bytes, decision_cache.heads.size(), evict, ggml_time_us() - start, gpu_bytes, budget);
     }
 
     int32_t restore_head(int32_t live_limit = 0) {
@@ -4856,7 +4870,8 @@ private:
                         slot.save_branch();
                     }
                     if (slot.decision_capture > 0 && slot.prompt.n_tokens() == slot.decision_capture) {
-                        slot.save_head(std::max<int>(params_base.n_ctx_checkpoints, slot.device_pool.size()));
+                        slot.save_head(std::max<int>(params_base.n_ctx_checkpoints, slot.device_pool.size()),
+                                params_base.n_parallel == 1 && params_base.n_ctx_checkpoints == 1);
                         slot.decision_capture = 0;
                     }
                     const int32_t decision_split = slot.prompt.n_tokens() < slot.decision_target && needs_checkpoint()

@@ -76,13 +76,32 @@ struct server_decision_cache {
 
     std::list<head> heads; // 最近使用的排在最前
 
-    // 每份循环状态约 50 MiB。为第二、第三份原有主检查点让出显存。
-    size_t kv_available(int checkpoints) const {
-        size_t left = size_t(std::max(0, 3 - checkpoints)) * 48 * 1024 * 1024;
+    size_t kv_remaining(size_t left) const {
         for (const auto & h : heads) {
             left -= std::min(left, h.kv_bytes);
         }
         return left;
+    }
+
+    // 多槽、多主检查点沿用原有预算。
+    size_t kv_available(int checkpoints) const {
+        return kv_remaining(size_t(std::max(0, 3 - checkpoints)) * 48 * 1024 * 1024);
+    }
+
+    // 单卡单槽按空闲显存逐头申请。上限只针对独立 KV，循环状态、活跃 KV、
+    // 主检查点和分叉仍按原路径分配。被淘汰头已经摘链，原缓冲可重用或先释放。
+    size_t kv_available_single(size_t total, size_t free_bytes, size_t recycled) const {
+        constexpr size_t mib = 1024 * 1024;
+        constexpr size_t reserve = 128 * mib;
+        if (free_bytes == 0 || free_bytes > total) {
+            return 0;
+        }
+        // P4 开启 ECC 后可见容量约 7.5 GiB。仅将超过该容量的部分用于扩大池子。
+        // 总量封顶避免首个长头在其他循环状态尚未分配时提前耗尽余量。
+        const size_t extra = total - std::min(total, size_t(7680 * mib));
+        const size_t limit = 160 * mib + std::min(extra, size_t(352 * mib));
+        const size_t usable = std::min(free_bytes, limit + reserve) + std::min(recycled, limit);
+        return usable > reserve ? std::min(kv_remaining(limit), usable - reserve) : 0;
     }
 
     // 正文相同还需确认上次的计算块末相同，才可沿用活跃序列上的 KV。
