@@ -519,6 +519,21 @@ static void test_decision_projection(testing & t) {
 
 static void test_decision_cache(testing & t) {
     using cache = server_decision_cache;
+    {
+        cache directory;
+        llama_tokens input(1025, 1);
+        for (size_t i = 0; i <= cache::max_heads; ++i) {
+            input[0] = (llama_token) i;
+            t.assert_equal("save directory head", true, directory.save(input, {512, 1024}, 1024, 1,
+                    [&](cache::head & h) {
+                        t.assert_equal("reset origin on eviction", -1, h.origin);
+                        t.assert_equal("reset byte boundary on eviction", size_t(0), h.state_bytes);
+                        h.origin = 123;
+                        h.state_bytes = 2048;
+                        return size_t(1);
+                    }));
+        }
+    }
     cache::meter meter;
     meter.begin(100);
     meter.begin(105);

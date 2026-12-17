@@ -226,6 +226,10 @@ struct server_task {
         int32_t                  prefix_end = 0; // sequential reuse, independent of parent/child scheduling
         int32_t                  branch_save = 0; // 后续较浅分叉需要的完整块末
         bool                     branch_read = false;
+        // 仅单槽 H2O 保留请求期引用，目录只回传边界，不含题面。
+        std::shared_ptr<const std::string> directory_state;
+        int32_t directory_request = -1;
+        bool directory_last = false;
         int32_t                  prefix_group = -1; // 同一请求首个任务的编号
 #endif
 
@@ -610,6 +614,7 @@ struct server_task_result_decision : server_task_result {
 
     int32_t n_tokens;
 #ifdef NVL_PASCAL_H2O
+    json cache_directory;
     int64_t cached_tokens = -1;
     int64_t avoided_us = 0;
     int64_t overhead_us = 0;

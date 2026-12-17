@@ -428,7 +428,18 @@ struct server_slot {
             SLT_WRN(*this, "PASCAL_HEAD_SAVE_FAILED tokens=%d bytes=%zu\n", n, bytes);
             return;
         }
-        const auto & h = decision_cache.heads.front();
+        auto & h = decision_cache.heads.front();
+        h.origin = task->decision.directory_request;
+        // 仅标出落在原始字符串内部的头。模板、截断、转义不明时不推测覆盖量。
+        const auto & state = task->decision.directory_state;
+        if (state && n >= 1024) {
+            const auto text = common_detokenize(ctx_tgt, h.tokens, true);
+            const auto pos = text.find(state->substr(0, 128));
+            if (pos != std::string::npos && text.size() - pos <= state->size() &&
+                    state->compare(0, text.size() - pos, text, pos, text.size() - pos) == 0) {
+                h.state_bytes = text.size() - pos;
+            }
+        }
         const size_t gpu_bytes = h.kv_bytes + (h.recurrent ? llama_device_snapshot_bytes(*h.recurrent) : 0);
         SLT_INF(*this, "PASCAL_HEAD_SAVE tokens=%d bytes=%zu heads=%zu evict=%d us=%" PRId64 " gpu_bytes=%zu\n",
                 n, h.host_bytes, decision_cache.heads.size(), evict, ggml_time_us() - start, gpu_bytes);
@@ -2765,6 +2776,23 @@ private:
         res->n_tokens = slot.task->n_tokens();
 #ifdef NVL_PASCAL_H2O
         // 以实际提交成功的 token 数复核最终命中，不能把 LCP、计划位置或回退前的状态算作命中。
+        // 由执行线程在最后一题拍摄完整目录，HTTP 线程不读取活动 slot。
+        if (slot.task->decision.directory_last) {
+            static const auto epoch = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+            auto heads = json::array();
+            for (const auto & h : slot.decision_cache.heads) {
+                if (h.live_only || h.tokens.size() < 1024 || h.origin < 0) {
+                    continue;
+                }
+                heads.push_back(json{
+                    {"origin", h.origin}, {"tokens", h.tokens.size()}, {"ends", h.ends},
+                    {"state_bytes", h.state_bytes}, {"gpu_kv", bool(h.kv)}, {"gpu_recurrent", bool(h.recurrent)},
+                });
+            }
+            res->cache_directory = json{{"epoch", epoch}, {"request", slot.task->decision.directory_request},
+                                        {"heads", std::move(heads)}};
+        }
         const auto & meter = slot.cache_meter;
         if (slot.stats.n_prompt_cached + slot.stats.n_prompt_processed == uint64_t(res->n_tokens)) {
             res->cached_tokens = slot.stats.n_prompt_cached;
@@ -7067,6 +7095,20 @@ void server_routes::init_routes() {
 #ifdef NVL_PASCAL_H2O
             if (params.n_parallel == 1 && params.n_ctx_checkpoints > 0 &&
                     decision.type == COMMON_DECISION_TYPE_H2O_LIGHTNING && files.empty()) {
+                if (params.n_ctx_checkpoints == 1 && !tasks.empty()) {
+                    std::shared_ptr<const std::string> raw;
+                    if (body.contains("state") && body.at("state").is_string() && body.at("state") == state) {
+                        const auto text = state.get<std::string>();
+                        if (text.size() >= 1024 && text.size() <= 65536) {
+                            raw = std::make_shared<const std::string>(text);
+                        }
+                    }
+                    for (auto & task : tasks) {
+                        task.decision.directory_request = tasks.front().id;
+                        task.decision.directory_state = raw;
+                    }
+                    tasks.back().decision.directory_last = true;
+                }
                 const int32_t prefix = server_decision_prefix(tasks);
                 for (auto & task : tasks) {
                     task.decision.prefix_end = prefix;
@@ -7138,6 +7180,10 @@ void server_routes::init_routes() {
         if (cache_known && n_tokens > 0 && cached <= n_tokens) {
             // 单槽按题顺序执行。首题不含本批前序问题带来的复用，单独暴露给调度观测。
             const auto * first = static_cast<const server_task_result_decision *>(all_results.results.front().get());
+            const auto * last = static_cast<const server_task_result_decision *>(all_results.results.back().get());
+            if (!last->cache_directory.is_null()) {
+                usage["cache_directory"] = last->cache_directory;
+            }
             usage["first_input_tokens"] = first->n_tokens;
             usage["first_cached_input_tokens"] = first->cached_tokens;
             usage["cached_input_tokens"] = cached;

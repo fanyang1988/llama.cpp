@@ -62,6 +62,8 @@ struct server_decision_cache {
 
     struct head {
         int64_t prefix_us = -1;
+        int32_t origin = -1;
+        size_t state_bytes = 0;
         llama_tokens tokens;
         cuts ends;
         common_state_data data;
@@ -239,6 +241,9 @@ private:
             heads.erase(it);
         }
         try {
+            // 淘汰后可复用显存，但不能继承旧题面的目录位置。
+            h.origin = -1;
+            h.state_bytes = 0;
             if (!init(h)) {
                 return false;
             }
