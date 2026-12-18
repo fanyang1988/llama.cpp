@@ -198,6 +198,14 @@ static __global__ void nvl_sq_weight(float * w, const float * is, int K, int M) 
     }
 }
 
+// 将四个相邻 K 位置的四个通道重排为每个通道一个 DP4A 操作数。
+static __device__ __forceinline__ int4 nvl_dp4a_interleave(const int4 a) {
+    const int lo0 = __byte_perm(a.x, a.y, 0x5140), hi0 = __byte_perm(a.x, a.y, 0x7362);
+    const int lo1 = __byte_perm(a.z, a.w, 0x5140), hi1 = __byte_perm(a.z, a.w, 0x7362);
+    return make_int4(__byte_perm(lo0, lo1, 0x5410), __byte_perm(lo0, lo1, 0x7632),
+                     __byte_perm(hi0, hi1, 0x5410), __byte_perm(hi0, hi1, 0x7632));
+}
+
 // sm_61：每个线程块处理 128 个通道以及 T 个 token，K 方向每次预取 16 或 32 字节。
 // 线性权重在共享内存中转置，分块权重直接向量读取，转置权重在寄存器中重组。
 // 线程块的两个缓冲区交替使用，同一个屏障同时保护上一块的读和下一块的写。
@@ -349,9 +357,13 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
     constexpr int channels = T == 144 ? 128 : 64;
     constexpr int H = channels / 16, J = T / 16;
     const int b = blockIdx.z, m0 = blockIdx.y * channels;
+    // 337–352 列按两个 176 列块计算，第二块仍有至少 161 个有效 token。
+    // 两路投影之间的跨度始终取完整的 ld，块内只需保护第 128 列之后的尾部。
+    const int first = T == 176 ? blockIdx.x * T : 0;
+    n -= first;
     const int8_t * w = b ? up : gate;
-    const int8_t * x = input + b*ld*K;
-    int32_t * out = acc + b*ld*M;
+    const int8_t * x = input + (b*ld + first)*K;
+    int32_t * out = acc + (b*ld + first)*M;
     const int t = threadIdx.x, row = t/2, q = (t%2)*4;
     const int u = t%2 + 2*(t/32), v = (t/2)%16;
     __shared__ __align__(16) int sw[2][8][channels + 4], sx[2][8][T + 4];
@@ -361,11 +373,10 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
         if (t < channels*2) {
             constexpr int group = channels / 4;
             const int * src = (const int *) (w + (k + (t/group)*4)*M + m0 + 4*(t%group));
-            const int a0 = src[0], a1 = src[M/4], a2 = src[M/2], a3 = src[3*M/4];
-            const int lo0 = __byte_perm(a0, a1, 0x5140), hi0 = __byte_perm(a0, a1, 0x7362);
-            const int lo1 = __byte_perm(a2, a3, 0x5140), hi1 = __byte_perm(a2, a3, 0x7362);
-            wa = make_int4(__byte_perm(lo0, lo1, 0x5410), __byte_perm(lo0, lo1, 0x7632),
-                           __byte_perm(hi0, hi1, 0x5410), __byte_perm(hi0, hi1, 0x7632));
+            wa = make_int4(src[0], src[M/4], src[M/2], src[3*M/4]);
+            if constexpr (T == 144) {
+                wa = nvl_dp4a_interleave(wa);
+            }
         }
         xa = *(const int4 *) (x + row*K + k + q*4);
         xb = row+128 < n ? *(const int4 *) (x + (row+128)*K + k + q*4) : make_int4(0, 0, 0, 0);
@@ -373,6 +384,9 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
     auto stage = [&](int p) {
         if (t < channels*2) {
             constexpr int group = channels / 4;
+            if constexpr (T != 144) {
+                wa = nvl_dp4a_interleave(wa);
+            }
             *(int4 *) &sw[p][t/group][4*(t%group)] = wa;
         }
         sx[p][q+0][row] = xa.x;
@@ -397,6 +411,12 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
         }
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
+            // 64 通道块在点积过半时重排下一组权重并写入另一缓冲区。
+            if constexpr (T != 144) {
+                if (k == 4 && kb + 32 < K) {
+                    stage(p ^ 1);
+                }
+            }
             const int4 g = *(const int4 *) &sw[p][k][u*4];
             int4 h = {};
             if constexpr (H == 8) {
@@ -418,8 +438,10 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
                 }
             }
         }
-        if (kb+32 < K) {
-            stage(p^1);
+        if constexpr (T == 144) {
+            if (kb + 32 < K) {
+                stage(p ^ 1);
+            }
         }
     }
 #pragma unroll
@@ -637,6 +659,105 @@ static void nvl_w8_gemm(cublasHandle_t handle, cudaStream_t stream, const nvl_w8
                               CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
 }
 
+static void nvl_project_a8(ggml_backend_cuda_context & ctx, const nvl_w8_entry & e, int8_t * xq,
+                           const float * xd, float * out, int N) {
+    const auto stream = ctx.stream();
+    const int M = e.M, Np = (N + 3) / 4 * 4;
+    if (nvl_try_dp4a(stream, e, xq, out, xd, N)) {
+        return;
+    }
+    ggml_cuda_pool_alloc<int32_t> tmp(ctx.pool(), size_t(M) * Np);
+    auto handle = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(handle, stream));
+    nvl_w8_gemm(handle, stream, e, xq, tmp.get(), N, Np);
+    nvl_w8_rescale_transpose<<<dim3((N + 31) / 32, (M + 31) / 32), dim3(32, 8), 0, stream>>>(
+        tmp.get(), out, e.d, xd, M, N, Np);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static __device__ __forceinline__ int8_t nvl_a8_rn(float v, float inv) {
+    return (int8_t) max(-127, min(127, __float2int_rn(v * inv)));
+}
+
+// 每个 warp 按原顺序归约一个 128 维头，所有头共用一份 4096 维行尺度。
+// 归一化和门控结果仅驻留寄存器，直接写出下一个投影所需的 A8。
+template<int threads>
+static __global__ void nvl_gdn_norm_gate_quant(const float4 * x, const float4 * z, const float4 * weight,
+                                               const float4 * smooth, float eps, char4 * out, float * scales) {
+    static_assert(1024 % threads == 0 && threads % 32 == 0);
+    const int row = blockIdx.x, t = threadIdx.x;
+    const float4 w = weight[t & 31];
+    __shared__ float warp_max[threads / 32];
+    float4 values[1024 / threads];
+    float a = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 1024 / threads; ++j) {
+        const int k = t + j * threads;
+        const int p = row * 1024 + k;
+        const float4 v = x[p], g = z[p], s = smooth[k];
+        const float sum = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+        const float scale = rsqrtf(warp_reduce_sum<32>(sum) / 128.0f + eps);
+        const float4 y = make_float4(scale * v.x * w.x * ggml_cuda_op_silu_single(g.x) * s.x,
+                                     scale * v.y * w.y * ggml_cuda_op_silu_single(g.y) * s.y,
+                                     scale * v.z * w.z * ggml_cuda_op_silu_single(g.z) * s.z,
+                                     scale * v.w * w.w * ggml_cuda_op_silu_single(g.w) * s.w);
+        values[j] = y;
+        a = fmaxf(a, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
+    }
+    const float inv = nvl_row_inverse(a, warp_max, scales, row);
+#pragma unroll
+    for (int j = 0; j < 1024 / threads; ++j) {
+        const float4 y = values[j];
+        out[row * 1024 + t + j * threads] = make_char4(nvl_a8_rn(y.x, inv), nvl_a8_rn(y.y, inv),
+                                                       nvl_a8_rn(y.z, inv), nvl_a8_rn(y.w, inv));
+    }
+}
+
+bool nvl_pascal_gdn_output(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * weight,
+                           ggml_tensor * gate, ggml_tensor * out) {
+    const auto stream = ctx.stream();
+    cudaStreamCaptureStatus cap;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+    if (cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    // 首次校准和打包仍走普通路径，两次投影都可用后才开始写入。
+    std::lock_guard<std::mutex> guard(nvl_w8_lock);
+    const nvl_w8_entry * weights[2];
+    for (int j = 0; j < 2; ++j) {
+        const auto * mm = j == 0 ? gate : out;
+        const auto * w = mm->src[0];
+        const int K = j == 0 ? 2560 : 4096, M = j == 0 ? 4096 : 2560;
+        const auto it = nvl_w8_weights.find(w->data);
+        if (!w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || !ggml_is_contiguous(w) ||
+                w->ne[0] != K || w->ne[1] != M || w->ne[2] != 1 || w->ne[3] != 1 ||
+                ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || it == nvl_w8_weights.end() ||
+                it->second.owner != w->buffer || !it->second.q || it->second.K != K || it->second.M != M) {
+            return false;
+        }
+        weights[j] = &it->second;
+    }
+
+    const int n = gate->ne[1];
+    ggml_cuda_pool_alloc<int8_t> a(ctx.pool(), 4096 * GGML_PAD(n, 4));
+    ggml_cuda_pool_alloc<float> scales(ctx.pool(), n);
+    nvl_reg_quant<2560><<<n, 256, 0, stream>>>((const float *) gate->src[1]->data, a.get(), scales.get(),
+                                              2560, weights[0]->inv_s);
+    CUDA_CHECK(cudaGetLastError());
+    nvl_project_a8(ctx, *weights[0], a.get(), scales.get(), (float *) gate->data, n);
+
+    constexpr int threads = 512;
+    nvl_gdn_norm_gate_quant<threads><<<n, threads, 0, stream>>>(
+        (const float4 *) norm->src[0]->data, (const float4 *) gate->data, (const float4 *) weight->data,
+        (const float4 *) weights[1]->inv_s, ggml_get_op_params_f32(norm, 0), (char4 *) a.get(), scales.get());
+    CUDA_CHECK(cudaGetLastError());
+    nvl_project_a8(ctx, *weights[1], a.get(), scales.get(), (float *) out->data, n);
+    nvl_w8_calls += 2;
+    nvl_w8_hits += 2;
+    return true;
+}
+
 static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
                          const ggml_tensor *                   w,
                          const ggml_tensor *                   x,
@@ -728,16 +849,7 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
         nvl_w8_quant_rows<<<N, 256, 0, stream>>>((const float *) x->data, xq.get(), xd.get(), K, N, x->nb[1] / 4, e.inv_s);
     }
     CUDA_CHECK(cudaGetLastError());
-    if (nvl_try_dp4a(stream, e, xq.get(), (float *) out->data, xd.get(), N)) {
-        return true;
-    }
-    ggml_cuda_pool_alloc<int32_t> tmp(ctx.pool(), size_t(M) * Np);
-    auto handle = ctx.cublas_handle();
-    CUBLAS_CHECK(cublasSetStream(handle, stream));
-    nvl_w8_gemm(handle, stream, e, xq.get(), tmp.get(), N, Np);
-    nvl_w8_rescale_transpose<<<dim3((N + 31) / 32, (M + 31) / 32), dim3(32, 8), 0, stream>>>(
-        tmp.get(), (float *) out->data, e.d, xd.get(), M, N, Np);
-    CUDA_CHECK(cudaGetLastError());
+    nvl_project_a8(ctx, e, xq.get(), xd.get(), (float *) out->data, N);
     return true;
 }
 
@@ -1027,12 +1139,17 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
         kernel<<<dim3(1, n <= 144 ? 72 : 144, 2), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
-    } else if (add && n > 176 && n <= 192) {
-        nvl_dual_gate<96><<<dim3(2, 72, 2), 256, 0, stream>>>(
+    } else if (add && ((n > 176 && n <= 192) || (n > 256 && n <= 288))) {
+        nvl_dual_gate<96><<<dim3((n + 95) / 96, 72, 2), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
-    } else if (add && n > 208 && n <= 224) {
-        nvl_dual_gate<112><<<dim3(2, 72, 2), 256, 0, stream>>>(
+    } else if (add && ((n > 208 && n <= 224) || (n > 288 && n <= 336) || (n > 384 && n <= 400))) {
+        // 每块复用一份权重，避开补到下一个 128 边界以及单独启动余列内核。
+        nvl_dual_gate<112><<<dim3((n + 111) / 112, 72, 2), 256, 0, stream>>>(
+            weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (add && n > 336 && n <= 352) {
+        nvl_narrow_gate<176><<<dim3(2, 144, 2), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
     } else if (add && n > 192 && n <= 208) {

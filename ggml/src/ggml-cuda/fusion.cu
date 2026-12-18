@@ -2017,6 +2017,51 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 #ifdef NVL_PASCAL_H2O
+// GDN 的状态已单独写回。只延后注意力值的归一化，让门控投影先产生 z。
+static bool nvl_try_gdn_output(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    auto ** nodes = graph->nodes + i;
+    const auto * norm = nodes[0];
+    const auto n = norm->ne[2];
+    if (norm->ne[0] != 128 || norm->ne[1] != 32 || n < 128 || n > 512 || norm->ne[3] != 1 ||
+            ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 ||
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_VIEW,
+                                                GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 7 }) ||
+            !ggml_check_edges(graph, i, {{1, 0, 0}, {3, 0, 2}, {4, 0, 3}, {5, 0, 1}, {5, 1, 4}, {6, 0, 5}, {7, 1, 6}})) {
+        return false;
+    }
+
+    const auto * values = norm->src[0];
+    const auto * weight = nodes[1]->src[1];
+    auto * gate = nodes[2];
+    const auto * x = gate->src[1];
+    auto * out = nodes[7];
+    const auto aligned = [](const ggml_tensor * t) {
+        return t && t->buffer && t->data && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+               reinterpret_cast<uintptr_t>(t->data) % 16 == 0;
+    };
+    if (!aligned(values) || values->op != GGML_OP_VIEW || !values->src[0] ||
+            values->src[0]->op != GGML_OP_GATED_DELTA_NET ||
+            values->view_offs ||
+            !ggml_are_same_shape(values, norm) || !aligned(weight) ||
+            weight->ne[0] != 128 || ggml_nelements(weight) != 128 || nodes[1]->src[2] || nodes[5]->src[2] ||
+            !aligned(x) || x->ne[0] != 2560 || x->ne[1] != n || x->ne[2] != 1 || x->ne[3] != 1 ||
+            !aligned(out) || !ggml_are_same_shape(out, x) || !aligned(gate) || gate->ne[0] != 4096 ||
+            gate->ne[1] != n || gate->ne[2] != 1 || gate->ne[3] != 1 || nodes[3]->view_offs ||
+            nodes[3]->data != gate->data || nodes[6]->data != nodes[5]->data ||
+            ggml_get_unary_op(nodes[4]) != GGML_UNARY_OP_SILU || !ggml_are_same_shape(nodes[6], gate) ||
+            !ggml_is_contiguous(nodes[6]) || nodes[6]->type != GGML_TYPE_F32 ||
+            ggml_cuda_tensors_overlap(gate, values) || ggml_cuda_tensors_overlap(gate, weight)) {
+        return false;
+    }
+    for (int j : { 0, 1, 3, 4, 5 }) {
+        if (nodes[j]->type != GGML_TYPE_F32 || !ggml_is_contiguous(nodes[j]) ||
+                !ggml_are_same_shape(nodes[j], norm)) {
+            return false;
+        }
+    }
+    return nvl_pascal_gdn_output(ctx, norm, weight, gate, out);
+}
+
 // 首个 ADD 也是子图输出。它可以原地写回同一行，不能覆盖相邻行或归一化权重。
 static int nvl_try_add_rms(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     auto ** nodes = graph->nodes + i;
@@ -2079,6 +2124,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
 #ifdef NVL_PASCAL_H2O
+    if (node->op == GGML_OP_RMS_NORM && nvl_try_gdn_output(*cuda_ctx, cgraph, i)) {
+        return 7;
+    }
     if (node->op == GGML_OP_ADD) {
         if (int skip = nvl_try_add_rms(*cuda_ctx, cgraph, i)) {
             return skip;
