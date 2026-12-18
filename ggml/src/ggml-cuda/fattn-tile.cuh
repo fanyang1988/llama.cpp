@@ -529,6 +529,57 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     }
 }
 
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+// 每个 warp 将同一份 Q 同时用于本分片连续两轮的 K。两个点积分别按原维度顺序累加。
+// 这里只合并点积，后面的掩码、softmax、V 累加及分片归约仍逐轮执行。
+static __device__ __forceinline__ void nvl_fa_kq_pair(
+        const float * q, const half2 * k, float * tile, int stride, int first, int second, int limit,
+        float (&scores)[2][4]) {
+    const int lane = threadIdx.x;
+    const int tid  = threadIdx.y * 32 + lane;
+    const int row  = tid / 4;
+    const int key  = (row < 32 ? first : second) + row % 32;
+
+#pragma unroll 1
+    for (int d = 0; d < 256; d += 32) {
+        // 末轮可能只剩一片，不读取超出实际遮罩边界的历史 K。
+        const int off = (tid % 4) * 4;
+        __align__(16) half2 values[4] = {};
+        if (key < limit) {
+            ggml_cuda_memcpy_1<16>(values, k + int64_t(key) * stride + d / 2 + off);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(values[i]);
+            ggml_cuda_memcpy_1<8>(tile + row * 36 + 2 * (off + i), &f);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 32; i += 4) {
+            float4 x, z;
+            ggml_cuda_memcpy_1<16>(&x, tile + lane * 36 + i);
+            ggml_cuda_memcpy_1<16>(&z, tile + (lane + 32) * 36 + i);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float4 y;
+                ggml_cuda_memcpy_1<16>(&y, q + (threadIdx.y * 4 + j) * 256 + d + i);
+                float & a = scores[0][j];
+                float & b = scores[1][j];
+                a += x.x * y.x;
+                a += x.y * y.y;
+                a += x.z * y.z;
+                a += x.w * y.w;
+                b += z.x * y.x;
+                b += z.y * y.y;
+                b += z.z * y.z;
+                b += z.w * y.w;
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_KQ, typename T_acc, typename T_K, typename T_V>
@@ -552,7 +603,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         const int k_VKQ_max,
         const int col_Q_0,
         const fattn_bias_indexed bias,
-        const int32_t * const __restrict__ rows) {
+        const int32_t * const __restrict__ rows,
+        const float * prepared_kq = nullptr) {
     constexpr int cpy_nb = 16;
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -580,17 +632,24 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
 
-    // KQ = K @ Q matrix multiplication:
-    constexpr int nbatch_K_last = DKQ % nbatch_K;
+    if (prepared_kq) {
 #pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
-    }
-    if (nbatch_K_last > 0) {
-        constexpr int k_KQ_0 = DKQ - nbatch_K_last;
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        for (int j = 0; j < cpw * (nbatch_fa / (np * warp_size)); ++j) {
+            KQ_acc[j] = prepared_kq[j];
+        }
+    } else {
+        // KQ = K @ Q matrix multiplication:
+        constexpr int nbatch_K_last = DKQ % nbatch_K;
+#pragma unroll
+        for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+            flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
+                Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        }
+        if (nbatch_K_last > 0) {
+            constexpr int k_KQ_0 = DKQ - nbatch_K_last;
+            flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
+                Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        }
     }
 
     // Apply logit softcap + mask, update KQ_max:
@@ -770,7 +829,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false> // D == head size
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false, bool pair_k = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_tile_get_occupancy(type_K, type_V, DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_tile(
         const float2 * Q_ptr,
@@ -920,7 +979,7 @@ static __global__ void flash_attn_tile(
     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #else
     __shared__ float Q_tmp[ncols * DKQ];
-    __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+    __shared__ float KV_tmp[pair_k ? 64 * 36 : nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
     __shared__ float KQ[ncols * nbatch_fa];
     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #endif // FAST_FP16_AVAILABLE
@@ -984,6 +1043,25 @@ static __global__ void flash_attn_tile(
     // Main loop over KV cache:
     const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    if constexpr (pair_k) {
+        static_assert(ncols1 == 16 && ncols2 == 2 && nbatch_fa == 32 && nbatch_K == 64 && cpw == 4);
+        static_assert(DKQ == 256 && DV == 256 && !use_kv_rows && !use_sparse && !bias_indexed);
+        const int step = gridDim.y * 32;
+        for (int k = blockIdx.y * 32; k < k_VKQ_max; k += 2 * step) {
+            float scores[2][4] = {};
+            nvl_fa_kq_pair(Q_tmp, K_h2, KV_tmp, stride_K2, k, k + step, k_VKQ_max, scores);
+#pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                if (k + z * step < k_VKQ_max) {
+                    flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, false, false, false, false>(
+                        Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2,
+                        stride_mask, KQ_max, KQ_sum, VKQ, k + z * step, k_VKQ_max, col_Q_0, head_bias, rows, scores[z]);
+                }
+            }
+        }
+    } else
+#endif
     if (ncols2 == 1 || use_sparse) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
@@ -1307,6 +1385,13 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
                 K->ne[1] % FATTN_KQ_STRIDE == 0 && mask && mask->ne[2] == 1 &&
                 max_bias == 0.0f && !use_logit_softcap) {
             if (Q->ne[1] == 512 && K->ne[1] >= 2048) {
+                if (!dst->src[4] && !dst->src[5] && mask->ne[3] == 1 && K->ne[3] == 1 &&
+                        K->ne[1] <= 16384 && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+                        K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && reinterpret_cast<uintptr_t>(K->data) % 16 == 0) {
+                    auto kernel = flash_attn_tile<256, 256, 16, 2, false, false, type_K, type_V, false, false, true>;
+                    launch_fattn<256, 16, 2, half2, half2>(ctx, dst, kernel, 8, 0, 32, true, true, false, false, 32);
+                    return;
+                }
                 launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
                 return;
             }
