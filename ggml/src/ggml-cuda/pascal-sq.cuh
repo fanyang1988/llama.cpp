@@ -338,6 +338,103 @@ static __global__ __launch_bounds__(256, 2) void nvl_dual_gate(
         j ? up : gate, x + j * ld * 2560, acc + j * ld * 9216, nullptr, nullptr, 9216, n, 2560);
 }
 
+// 129–176 列在一个线程块内覆盖全部 token，两路投影各读一次对应的权重。
+// 160 和 176 列减半通道数，避免每线程保留 80 或 88 个整数累加器。
+template<int T>
+static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
+        const int8_t * __restrict__ gate, const int8_t * __restrict__ up,
+        const int8_t * __restrict__ input, int32_t * __restrict__ acc, int n, int ld) {
+    static_assert(T == 144 || T == 160 || T == 176);
+    constexpr int M = 9216, K = 2560;
+    constexpr int channels = T == 144 ? 128 : 64;
+    constexpr int H = channels / 16, J = T / 16;
+    const int b = blockIdx.z, m0 = blockIdx.y * channels;
+    const int8_t * w = b ? up : gate;
+    const int8_t * x = input + b*ld*K;
+    int32_t * out = acc + b*ld*M;
+    const int t = threadIdx.x, row = t/2, q = (t%2)*4;
+    const int u = t%2 + 2*(t/32), v = (t/2)%16;
+    __shared__ __align__(16) int sw[2][8][channels + 4], sx[2][8][T + 4];
+    int sums[H][J] = {};
+    int4 wa, xa, xb;
+    auto load = [&](int k) {
+        if (t < channels*2) {
+            constexpr int group = channels / 4;
+            const int * src = (const int *) (w + (k + (t/group)*4)*M + m0 + 4*(t%group));
+            const int a0 = src[0], a1 = src[M/4], a2 = src[M/2], a3 = src[3*M/4];
+            const int lo0 = __byte_perm(a0, a1, 0x5140), hi0 = __byte_perm(a0, a1, 0x7362);
+            const int lo1 = __byte_perm(a2, a3, 0x5140), hi1 = __byte_perm(a2, a3, 0x7362);
+            wa = make_int4(__byte_perm(lo0, lo1, 0x5410), __byte_perm(lo0, lo1, 0x7632),
+                           __byte_perm(hi0, hi1, 0x5410), __byte_perm(hi0, hi1, 0x7632));
+        }
+        xa = *(const int4 *) (x + row*K + k + q*4);
+        xb = row+128 < n ? *(const int4 *) (x + (row+128)*K + k + q*4) : make_int4(0, 0, 0, 0);
+    };
+    auto stage = [&](int p) {
+        if (t < channels*2) {
+            constexpr int group = channels / 4;
+            *(int4 *) &sw[p][t/group][4*(t%group)] = wa;
+        }
+        sx[p][q+0][row] = xa.x;
+        sx[p][q+1][row] = xa.y;
+        sx[p][q+2][row] = xa.z;
+        sx[p][q+3][row] = xa.w;
+        if (row < T-128) {
+            sx[p][q+0][128+row] = xb.x;
+            sx[p][q+1][128+row] = xb.y;
+            sx[p][q+2][128+row] = xb.z;
+            sx[p][q+3][128+row] = xb.w;
+        }
+    };
+    load(0);
+    stage(0);
+#pragma unroll 4
+    for (int kb = 0; kb < K; kb += 32) {
+        const int p = (kb/32)&1;
+        __syncthreads();
+        if (kb+32 < K) {
+            load(kb+32);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int4 g = *(const int4 *) &sw[p][k][u*4];
+            int4 h = {};
+            if constexpr (H == 8) {
+                h = *(const int4 *) &sw[p][k][u*4+64];
+            }
+            const int4 a = *(const int4 *) &sx[p][k][v*4];
+            const int4 z = *(const int4 *) &sx[p][k][v*4+64];
+            const int ww[] = {g.x, g.y, g.z, g.w, h.x, h.y, h.z, h.w};
+            int xx[J] = {a.x, a.y, a.z, a.w, z.x, z.y, z.z, z.w};
+#pragma unroll
+            for (int j = 8; j < J; ++j) {
+                xx[j] = sx[p][k][128 + 16*(j-8) + v];
+            }
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+#pragma unroll
+                for (int i = 0; i < H; ++i) {
+                    sums[i][j] = __dp4a(ww[i], xx[j], sums[i][j]);
+                }
+            }
+        }
+        if (kb+32 < K) {
+            stage(p^1);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int r = j < 8 ? v*4 + j%4 + (j/4)*64 : 128 + 16*(j-8) + v;
+        if (r < n) {
+#pragma unroll
+            for (int i = 0; i < H/4; ++i) {
+                *(int4 *) (out + r*M + m0 + u*4 + 64*i) = make_int4(
+                    sums[i*4][j], sums[i*4+1][j], sums[i*4+2][j], sums[i*4+3][j]);
+            }
+        }
+    }
+}
+
 // 固定投影形状，使 K 循环和加载地址在编译期确定。保留原布局、缩放顺序和越界保护。
 template<int M, int T, bool Compact>
 static __global__ __launch_bounds__(Compact ? 128 : 256, Compact ? 3 : 2) void nvl_dp4a_fixed(
@@ -898,6 +995,11 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     if (full) {
         nvl_ffn512<<<dim3(4, 72), 512, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), weights[0]->d, weights[1]->d, scales.get(), (float4 *) acc.get());
+        CUDA_CHECK(cudaGetLastError());
+    } else if (add && n > 128 && n <= 176) {
+        auto kernel = n <= 144 ? nvl_narrow_gate<144> : n <= 160 ? nvl_narrow_gate<160> : nvl_narrow_gate<176>;
+        kernel<<<dim3(1, n <= 144 ? 72 : 144, 2), 256, 0, stream>>>(
+            weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
     } else if (add && n > 176 && n <= 192) {
         nvl_dual_gate<96><<<dim3(2, 72, 2), 256, 0, stream>>>(
