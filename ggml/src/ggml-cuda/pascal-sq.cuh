@@ -436,30 +436,29 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
 }
 
 // 固定投影形状，使 K 循环和加载地址在编译期确定。保留原布局、缩放顺序和越界保护。
-template<int M, int T, bool Compact>
+template<int M, int K, int T, bool Compact>
 static __global__ __launch_bounds__(Compact ? 128 : 256, Compact ? 3 : 2) void nvl_dp4a_fixed(
         const int8_t * w, const int8_t * x, float * out, const float * wd, const float * xd, int n) {
     static_assert(M == 1024 || M == 2560 || M == 4096 || M == 8192);
-    constexpr bool down = M == 2560;
-    constexpr auto layout = nvl_weight_layout(down ? 9216 : 2560, M);
-    nvl_dp4a_tile<T, layout, false, Compact, down ? 4 : 2>(w, x, out, wd, xd, M, n, down ? 9216 : 2560);
+    static_assert(M == 2560 ? (K == 4096 || K == 9216) : K == 2560);
+    constexpr auto layout = nvl_weight_layout(K, M);
+    nvl_dp4a_tile<T, layout, false, Compact, K == 9216 ? 4 : 2>(w, x, out, wd, xd, M, n, K);
 }
 
 static unsigned long long nvl_dp96_calls = 0, nvl_dp112_calls = 0;
 static unsigned long long nvl_dp64_calls = 0, nvl_dp80_calls = 0, nvl_ffn_tail_calls = 0;
 
 static unsigned long long nvl_compact_calls = 0;
-template<int T, nvl_w8_layout L, bool Compact = false, int FixedM = 0>
+template<int T, nvl_w8_layout L, bool Compact = false, int FixedM = 0, int FixedK = 2560>
 static void nvl_launch_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
                             const float * xd, int N) {
     nvl_compact_calls += Compact;
     const dim3 grid((N + T - 1) / T, e.M / 128);
     constexpr int threads = Compact ? 128 : 256;
     if constexpr (FixedM) {
-        constexpr int K = FixedM == 2560 ? 9216 : 2560;
-        static_assert(L == nvl_weight_layout(K, FixedM));
-        GGML_ASSERT(e.M == FixedM && e.K == K);
-        nvl_dp4a_fixed<FixedM, T, Compact><<<grid, threads, 0, stream>>>(e.q, x, out, e.d, xd, N);
+        static_assert(L == nvl_weight_layout(FixedK, FixedM));
+        GGML_ASSERT(e.M == FixedM && e.K == FixedK);
+        nvl_dp4a_fixed<FixedM, FixedK, T, Compact><<<grid, threads, 0, stream>>>(e.q, x, out, e.d, xd, N);
     } else {
         nvl_dp4a_rescale<T, L, false, Compact><<<grid, threads, 0, stream>>>(e.q, x, out, e.d, xd, e.M, N, e.K);
     }
@@ -473,17 +472,18 @@ static void nvl_launch_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const i
 template<int M>
 static void nvl_launch_mid(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
                            const float * xd, int N) {
-    constexpr auto layout = nvl_weight_layout(M == 2560 ? 9216 : 2560, M);
+    constexpr int K = M == 2560 ? 9216 : 2560;
+    constexpr auto layout = nvl_weight_layout(K, M);
     if (N <= 160) {
-        nvl_launch_dp4a<80, layout, false, M>(stream, e, x, out, xd, N);
+        nvl_launch_dp4a<80, layout, false, M, K>(stream, e, x, out, xd, N);
     } else if constexpr (M == 1024) {
-        nvl_launch_dp4a<64, layout, false, M>(stream, e, x, out, xd, N);
+        nvl_launch_dp4a<64, layout, false, M, K>(stream, e, x, out, xd, N);
     } else if (N <= 192) {
-        nvl_launch_dp4a<M == 2560 ? 96 : 64, layout, false, M>(stream, e, x, out, xd, N);
+        nvl_launch_dp4a<M == 2560 ? 96 : 64, layout, false, M, K>(stream, e, x, out, xd, N);
     } else if constexpr (M == 4096) {
-        nvl_launch_dp4a<56, layout, true, M>(stream, e, x, out, xd, N);
+        nvl_launch_dp4a<56, layout, true, M, K>(stream, e, x, out, xd, N);
     } else {
-        nvl_launch_dp4a<112, layout, false, M>(stream, e, x, out, xd, N);
+        nvl_launch_dp4a<112, layout, false, M, K>(stream, e, x, out, xd, N);
     }
 }
 
@@ -522,18 +522,35 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
             nvl_launch_dp4a<80, nvl_w8_layout::blocked, false, 8192>(stream, e, x, out, xd, N);
         } else if (M == 4096 && N > 224 && N <= 240) {
             nvl_launch_dp4a<48, nvl_w8_layout::blocked, true>(stream, e, x, out, xd, N);
-        } else if (M == 4096 && N > 256 && N <= 280) {
-            nvl_launch_dp4a<56, nvl_w8_layout::blocked, true>(stream, e, x, out, xd, N);
-        } else if (M == 4096 && ((N > 280 && N <= 320) || (N > 336 && N <= 384) || (N > 400 && N <= 448))) {
+        } else if (N >= 256 && N <= 384) {
+            // 同为 2560 输入，4096 行更适合紧凑块，8192 行优先整除或接近整除。
+            constexpr auto blocked = nvl_w8_layout::blocked;
+            if (M == 4096) {
+                if (N > 256 && N <= 280) {
+                    nvl_launch_dp4a<56, blocked, true, 4096>(stream, e, x, out, xd, N);
+                } else if (N > 320 && N <= 336) {
+                    nvl_launch_dp4a<112, blocked, false, 4096>(stream, e, x, out, xd, N);
+                } else {
+                    nvl_launch_dp4a<64, blocked, true, 4096>(stream, e, x, out, xd, N);
+                }
+            } else if (N == 256) {
+                nvl_launch_dp4a<64, blocked, false, 8192>(stream, e, x, out, xd, N);
+            } else if (N <= 288) {
+                nvl_launch_dp4a<96, blocked, false, 8192>(stream, e, x, out, xd, N);
+            } else if (N <= 320) {
+                nvl_launch_dp4a<80, blocked, false, 8192>(stream, e, x, out, xd, N);
+            } else if (N <= 336) {
+                nvl_launch_dp4a<112, blocked, false, 8192>(stream, e, x, out, xd, N);
+            } else {
+                nvl_launch_dp4a<128, blocked, false, 8192>(stream, e, x, out, xd, N);
+            }
+        } else if (M == 4096 && N > 400 && N <= 448) {
             nvl_launch_dp4a<64, nvl_w8_layout::blocked, true>(stream, e, x, out, xd, N);
-        } else if (N > 288 && N <= 320) {
-            nvl_launch_dp4a<64, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
         } else if (N > 384 && N <= 400) {
             nvl_launch_dp4a<80, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if ((N > 256 && N <= 288) || (N > 448 && N <= 480)) {
+        } else if (N > 448 && N <= 480) {
             nvl_launch_dp4a<96, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if ((N > 320 && N <= 336) ||
-                   (N > 400 && N <= 448) || (M == 4096 && N > 480 && N <= 512)) {
+        } else if ((N > 400 && N <= 448) || (M == 4096 && N > 480 && N <= 512)) {
             nvl_launch_dp4a<112, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
         } else {
             nvl_launch_dp4a<128, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
@@ -543,13 +560,22 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
         if (N <= 224) {
             nvl_launch_mid<2560>(stream, e, x, out, xd, N);
         } else if (N <= 320) {
-            nvl_launch_dp4a<80, nvl_w8_layout::transposed>(stream, e, x, out, xd, N);
+            nvl_launch_dp4a<80, nvl_w8_layout::transposed, false, 2560, 9216>(stream, e, x, out, xd, N);
         } else {
-            nvl_launch_dp4a<96, nvl_w8_layout::transposed>(stream, e, x, out, xd, N);
+            nvl_launch_dp4a<96, nvl_w8_layout::transposed, false, 2560, 9216>(stream, e, x, out, xd, N);
         }
         ++nvl_transposed_calls;
-    } else if (K == 4096 && M == 2560 && ((N >= 128 && N <= 224) || (N > 256 && N <= 448))) {
-        if ((N > 128 && N <= 160) || (N > 256 && N <= 320)) {
+    } else if (K == 4096 && M == 2560 && N >= 256 && N <= 384) {
+        // 输出投影为行连续布局。256 列正好用两块，较长输入用四块，保持缩放顺序。
+        if (N == 256) {
+            nvl_launch_dp4a<128, nvl_w8_layout::linear, false, 2560, 4096>(stream, e, x, out, xd, N);
+        } else if (N <= 320) {
+            nvl_launch_dp4a<80, nvl_w8_layout::linear, false, 2560, 4096>(stream, e, x, out, xd, N);
+        } else {
+            nvl_launch_dp4a<96, nvl_w8_layout::linear, false, 2560, 4096>(stream, e, x, out, xd, N);
+        }
+    } else if (K == 4096 && M == 2560 && ((N >= 128 && N <= 224) || (N > 384 && N <= 448))) {
+        if (N > 128 && N <= 160) {
             nvl_launch_dp4a<80, nvl_w8_layout::linear>(stream, e, x, out, xd, N);
         } else if ((N > 192 && N <= 224) || N > 384) {
             nvl_launch_dp4a<112, nvl_w8_layout::linear>(stream, e, x, out, xd, N);
