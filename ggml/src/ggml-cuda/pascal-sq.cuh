@@ -643,9 +643,91 @@ static __global__ void nvl_pair_output(const int32_t * gate, const int32_t * up,
     }
 }
 
-// gate/up 的 INT32 累加值直接缩放、激活、平滑并量化为 down 的 A8 输入。
+// 9216 个通道，每个线程分三轮各处理四个通道。
 static constexpr int nvl_pair_threads = 768;
 
+// 满块的每个线程块同时处理 128 个 token 和 128 个通道。gate、up 各用自己的
+// 平滑权重和 A8 输入，保留两路整数累加器，只将逐点乘积交给下投影的整行量化。
+static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
+        const int8_t * __restrict__ gate, const int8_t * __restrict__ up,
+        const int8_t * __restrict__ inputs,
+        const float * __restrict__ gd, const float * __restrict__ ud,
+        const float * __restrict__ scales, float4 * __restrict__ out) {
+    constexpr int K = 2560, M = 9216;
+    __shared__ __align__(16) int sw[2][8][260], sx[2][8][260];
+    const int t = threadIdx.x, lane = t & 255, side = t >> 8;
+    const int m0 = blockIdx.y * 128, n0 = blockIdx.x * 128;
+    const int u = t % 2 + 2 * ((t / 32) % 8), v = (t / 2) % 16 + 16 * (t / 256);
+    const int8_t * mat = side ? up : gate;
+    int4 w, x;
+    auto load = [&](int k) {
+        const int * src = (const int *) (mat + (k + (lane/32)*4)*M + m0 + 4*(lane%32));
+        const int a0 = src[0], a1 = src[M/4], a2 = src[M/2], a3 = src[3*M/4];
+        const int lo0 = __byte_perm(a0, a1, 0x5140), hi0 = __byte_perm(a0, a1, 0x7362);
+        const int lo1 = __byte_perm(a2, a3, 0x5140), hi1 = __byte_perm(a2, a3, 0x7362);
+        w = make_int4(__byte_perm(lo0, lo1, 0x5410), __byte_perm(lo0, lo1, 0x7632),
+                      __byte_perm(hi0, hi1, 0x5410), __byte_perm(hi0, hi1, 0x7632));
+        x = *(const int4 *) (inputs + (n0 + 512*side + lane/2)*K + k + (lane%2)*16);
+    };
+    auto stage = [&](int p) {
+        *(int4 *) &sw[p][lane/32][128*side + 4*(lane%32)] = w;
+        const int col = 128*side + lane/2, q = 4*(lane%2);
+        sx[p][q + 0][col] = x.x;
+        sx[p][q + 1][col] = x.y;
+        sx[p][q + 2][col] = x.z;
+        sx[p][q + 3][col] = x.w;
+    };
+    int acc[2][4][8] = {};
+    load(0);
+    stage(0);
+#pragma unroll 2
+    for (int kb = 0; kb < K; kb += 32) {
+        const int p = (kb / 32) & 1;
+        __syncthreads();
+        if (kb + 32 < K) {
+            load(kb + 32);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const int4 g = *(const int4 *) &sw[p][k][128*b + u*4];
+                const int4 h = *(const int4 *) &sw[p][k][128*b + u*4 + 64];
+                const int4 a = *(const int4 *) &sx[p][k][128*b + v*4];
+                const int ww[] = {g.x, g.y, g.z, g.w, h.x, h.y, h.z, h.w};
+                const int aa[] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        acc[b][j][i] = __dp4a(ww[i], aa[j], acc[b][j][i]);
+                    }
+                }
+            }
+        }
+        if (kb + 32 < K) {
+            stage(p ^ 1);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int m = m0 + u*4 + r*64;
+        const float4 g = *(const float4 *) (gd + m), h = *(const float4 *) (ud + m);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + v*4 + j;
+            auto mul = [&](int i, float gs, float us) {
+                const float a = float(acc[0][j][4*r+i]) * gs * scales[n];
+                const float b = float(acc[1][j][4*r+i]) * us * scales[n+512];
+                return ggml_cuda_op_silu_single(a) * b;
+            };
+            out[(n*M + m)/4] = make_float4(mul(0, g.x, h.x), mul(1, g.y, h.y), mul(2, g.z, h.z), mul(3, g.w, h.w));
+        }
+    }
+}
+
+// 满块已完成激活和乘法，gate 指向 FP32 乘积，其余路径使用两份 INT32 投影。
+template<bool Fused>
 static __global__ void nvl_pair_quant(const int32_t * gate, const int32_t * up, const float * gd, const float * ud,
                                       const float * gx, const float * ux, const float * smooth,
                                       int8_t * out, float * scales) {
@@ -661,15 +743,22 @@ static __global__ void nvl_pair_quant(const int32_t * gate, const int32_t * up, 
     for (int j = 0; j < count; ++j) {
         const int k = t + j*nvl_pair_threads;
         const int pos = row*width + k;
-        const int4 g = ((const int4 *) gate)[pos], u = ((const int4 *) up)[pos];
-        const float4 d = ((const float4 *) gd)[k], e = ((const float4 *) ud)[k], s = ((const float4 *) smooth)[k];
-        const auto act = [&](int gate_acc, int up_acc, float gi, float ui, float sm) {
-            const float x = float(gate_acc) * gi * gx[row];
-            const float y = float(up_acc) * ui * ux[row];
-            return (ggml_cuda_op_silu_single(x) * y) * sm;
-        };
-        const float4 v = make_float4(act(g.x, u.x, d.x, e.x, s.x), act(g.y, u.y, d.y, e.y, s.y),
-                                     act(g.z, u.z, d.z, e.z, s.z), act(g.w, u.w, d.w, e.w, s.w));
+        float4 v;
+        if constexpr (Fused) {
+            const float4 a4 = ((const float4 *) gate)[pos];
+            const float4 s = ((const float4 *) smooth)[k];
+            v = make_float4(a4.x*s.x, a4.y*s.y, a4.z*s.z, a4.w*s.w);
+        } else {
+            const int4 g = ((const int4 *) gate)[pos], u = ((const int4 *) up)[pos];
+            const float4 d = ((const float4 *) gd)[k], e = ((const float4 *) ud)[k], s = ((const float4 *) smooth)[k];
+            const auto act = [&](int gate_acc, int up_acc, float gi, float ui, float sm) {
+                const float x = float(gate_acc) * gi * gx[row];
+                const float y = float(up_acc) * ui * ux[row];
+                return (ggml_cuda_op_silu_single(x) * y) * sm;
+            };
+            v = make_float4(act(g.x, u.x, d.x, e.x, s.x), act(g.y, u.y, d.y, e.y, s.y),
+                            act(g.z, u.z, d.z, e.z, s.z), act(g.w, u.w, d.w, e.w, s.w));
+        }
         values[j] = v;
         a = fmaxf(a, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
     }
@@ -794,7 +883,10 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     const int n = x->ne[1], ld = (n + 3) / 4 * 4;
     ggml_cuda_pool_alloc<int8_t>  a(ctx.pool(), ld * (down ? 9216 : 2560));
     ggml_cuda_pool_alloc<float>   scales(ctx.pool(), (down ? 3 : 2) * n);
-    ggml_cuda_pool_alloc<int32_t> acc(ctx.pool(), 2 * ld * 9216);
+    // 仅残差融合路径有两份独立的输入。满块只需一份 512 × 9216 的临时结果，
+    // 整行量化读完后，此缓冲区仍足以容纳下投影的 512 × 2560 个整数。
+    const bool full = add && down && n == 512;
+    ggml_cuda_pool_alloc<int32_t> acc(ctx.pool(), (full ? 1 : 2) * ld * 9216);
     auto handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, stream));
     // down 存在时，临时 A8 缓冲区有 9216 列，足够放两份各 2560 列的输入。
@@ -803,7 +895,11 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
         nvl_launch_norm(stream, add, glu->src[0]->src[1], weights, a.get(), scales.get());
     }
     // 只有融合残差路径同时保留两组独立量化的输入，ld 包含每组的对齐填充。
-    if (add && n > 176 && n <= 192) {
+    if (full) {
+        nvl_ffn512<<<dim3(4, 72), 512, 0, stream>>>(
+            weights[0]->q, weights[1]->q, a.get(), weights[0]->d, weights[1]->d, scales.get(), (float4 *) acc.get());
+        CUDA_CHECK(cudaGetLastError());
+    } else if (add && n > 176 && n <= 192) {
         nvl_dual_gate<96><<<dim3(2, 72, 2), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
@@ -835,10 +931,16 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
         auto * xd = scales.get() + 2*n;
         auto * dst = (float *) down->data;
         const auto & w = *weights[2];
-        nvl_pair_quant<<<n, nvl_pair_threads, 0, stream>>>(acc.get(), acc.get() + ld * 9216, weights[0]->d, weights[1]->d,
-                                              scales.get(), scales.get() + n, w.inv_s, a.get(), xd);
+        if (full) {
+            nvl_pair_quant<true><<<n, nvl_pair_threads, 0, stream>>>(
+                acc.get(), nullptr, nullptr, nullptr, nullptr, nullptr, w.inv_s, a.get(), xd);
+        } else {
+            nvl_pair_quant<false><<<n, nvl_pair_threads, 0, stream>>>(
+                acc.get(), acc.get() + ld * 9216, weights[0]->d, weights[1]->d,
+                scales.get(), scales.get() + n, w.inv_s, a.get(), xd);
+        }
         CUDA_CHECK(cudaGetLastError());
-        // 两组累加值已读完，同一条流复用它们的缓冲区。
+        // 中间值已读完，同一条流复用它们的缓冲区。
         if (!nvl_try_dp4a(stream, w, a.get(), dst, xd, n)) {
             nvl_w8_gemm(handle, stream, w, a.get(), acc.get(), n, ld);
             nvl_w8_rescale_transpose<<<dim3((n + 31) / 32, 80), dim3(32, 8), 0, stream>>>(
