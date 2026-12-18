@@ -508,7 +508,9 @@ static void nvl_launch_output(cudaStream_t stream, const nvl_w8_entry & e, const
     static_assert(layout == nvl_w8_layout::blocked);
     if (N == 512) {
         nvl_full_dp4a<2560, K, 128, 4><<<dim3(4, 20), 256, 0, stream>>>(e.q, x, out, e.d, xd);
-    } else if (N == 64) {
+    } else if (N == 64 || (K == 9216 && N <= 112)) {
+        // FFN 下投影的 65–112 列使用两个 256 线程块，K 步长从 16 增至 32。
+        // 尾列由原有的加载和写回边界保护，4096 维输出投影仍用紧凑块。
         nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else if (N < 97) {
         nvl_launch_dp4a<48, layout, true, 2560, K>(stream, e, x, out, xd, N);
