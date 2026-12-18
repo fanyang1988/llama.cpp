@@ -524,13 +524,14 @@ static void nvl_launch_output(cudaStream_t stream, const nvl_w8_entry & e, const
     } else if (N == 128) {
         // 两个 64 列块让 2560 通道投影从 20 个线程块增加到 40 个。
         nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
-    } else if ((N > 128 && N <= 160) || (N > 288 && N <= 320)) {
+    } else if ((N > 128 && N <= 160) || (N > (K == 9216 ? 256 : 288) && N <= 320)) {
+        // 257–288 列的下投影也用四块，使 20 个通道块各自多一个并行块。
         nvl_launch_dp4a<80, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else if (N > 160 && N <= 192) {
         nvl_launch_dp4a<K == 4096 ? 64 : 96, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else if ((N > 192 && N <= 224) || (N > 384 && N <= 448)) {
         nvl_launch_dp4a<112, layout, false, 2560, K>(stream, e, x, out, xd, N);
-    } else if ((N > 256 && N <= 288) || (N > 320 && N <= 384) || (N > 448 && N <= 480)) {
+    } else if ((K == 4096 && N > 256 && N <= 288) || (N > 320 && N <= 384) || (N > 448 && N <= 480)) {
         nvl_launch_dp4a<96, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else {
         nvl_launch_dp4a<128, layout, false, 2560, K>(stream, e, x, out, xd, N);
@@ -606,13 +607,17 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
             } else {
                 nvl_launch_dp4a<128, blocked, false, 8192>(stream, e, x, out, xd, N);
             }
-        } else if (M == 4096 && N > 400 && N <= 448) {
-            nvl_launch_dp4a<64, nvl_w8_layout::blocked, true>(stream, e, x, out, xd, N);
+        } else if (N > 400 && N <= 448) {
+            if (M == 8192) {
+                nvl_launch_dp4a<112, nvl_w8_layout::blocked, false, 8192>(stream, e, x, out, xd, N);
+            } else {
+                nvl_launch_dp4a<64, nvl_w8_layout::blocked, true>(stream, e, x, out, xd, N);
+            }
         } else if (N > 384 && N <= 400) {
             nvl_launch_dp4a<80, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
         } else if (N > 448 && N <= 480) {
             nvl_launch_dp4a<96, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if ((N > 400 && N <= 448) || (M == 4096 && N > 480 && N <= 512)) {
+        } else if (M == 4096 && N > 480 && N <= 512) {
             nvl_launch_dp4a<112, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
         } else {
             nvl_launch_dp4a<128, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
@@ -895,17 +900,20 @@ static __global__ void nvl_pair_output(const int32_t * gate, const int32_t * up,
 // 9216 个通道，每个线程分三轮各处理四个通道。
 static constexpr int nvl_pair_threads = 768;
 
-// 满块的每个线程块同时处理 128 个 token 和 128 个通道。gate、up 各用自己的
+// 每块同时处理 128 个 token 和 128 个通道。gate、up 各用自己的
 // 平滑权重和 A8 输入，保留两路整数累加器，只将逐点乘积交给下投影的整行量化。
+template<bool full>
 static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
         const int8_t * __restrict__ gate, const int8_t * __restrict__ up,
         const int8_t * __restrict__ inputs,
         const float * __restrict__ gd, const float * __restrict__ ud,
-        const float * __restrict__ scales, float4 * __restrict__ out) {
+        const float * __restrict__ scales, float4 * __restrict__ out, int cols, int ld) {
     constexpr int K = 2560, M = 9216;
     __shared__ __align__(16) int sw[2][8][260], sx[2][8][260];
     const int t = threadIdx.x, lane = t & 255, side = t >> 8;
-    const int m0 = blockIdx.y * 128, n0 = blockIdx.x * 128;
+    // 最后一个非满块向前覆盖，保持主循环完全向量化，只写未覆盖的列。
+    const int m0 = blockIdx.y * 128, first = blockIdx.x * 128;
+    const int n0 = full ? first : min(first, cols - 128);
     const int u = t % 2 + 2 * ((t / 32) % 8), v = (t / 2) % 16 + 16 * (t / 256);
     const int8_t * mat = side ? up : gate;
     int4 w, x;
@@ -916,7 +924,7 @@ static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
         const int lo1 = __byte_perm(a2, a3, 0x5140), hi1 = __byte_perm(a2, a3, 0x7362);
         w = make_int4(__byte_perm(lo0, lo1, 0x5410), __byte_perm(lo0, lo1, 0x7632),
                       __byte_perm(hi0, hi1, 0x5410), __byte_perm(hi0, hi1, 0x7632));
-        x = *(const int4 *) (inputs + (n0 + 512*side + lane/2)*K + k + (lane%2)*16);
+        x = *(const int4 *) (inputs + (n0 + (full ? 512 : ld)*side + lane/2)*K + k + (lane%2)*16);
     };
     auto stage = [&](int p) {
         *(int4 *) &sw[p][lane/32][128*side + 4*(lane%32)] = w;
@@ -967,15 +975,17 @@ static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
             const int n = n0 + v*4 + j;
             auto mul = [&](int i, float gs, float us) {
                 const float a = float(acc[0][j][4*r+i]) * gs * scales[n];
-                const float b = float(acc[1][j][4*r+i]) * us * scales[n+512];
+                const float b = float(acc[1][j][4*r+i]) * us * scales[n + (full ? 512 : cols)];
                 return ggml_cuda_op_silu_single(a) * b;
             };
-            out[(n*M + m)/4] = make_float4(mul(0, g.x, h.x), mul(1, g.y, h.y), mul(2, g.z, h.z), mul(3, g.w, h.w));
+            if (full || n >= first) {
+                out[(n*M + m)/4] = make_float4(mul(0, g.x, h.x), mul(1, g.y, h.y), mul(2, g.z, h.z), mul(3, g.w, h.w));
+            }
         }
     }
 }
 
-// 满块已完成激活和乘法，gate 指向 FP32 乘积，其余路径使用两份 INT32 投影。
+// 融合路径已完成激活和乘法，gate 指向 FP32 乘积，其余路径使用两份 INT32 投影。
 template<bool Fused>
 static __global__ void nvl_pair_quant(const int32_t * gate, const int32_t * up, const float * gd, const float * ud,
                                       const float * gx, const float * ux, const float * smooth,
@@ -1133,9 +1143,10 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     const int n = x->ne[1], ld = (n + 3) / 4 * 4;
     ggml_cuda_pool_alloc<int8_t>  a(ctx.pool(), ld * (down ? 9216 : 2560));
     ggml_cuda_pool_alloc<float>   scales(ctx.pool(), (down ? 3 : 2) * n);
-    // 仅残差融合路径有两份独立的输入。满块只需一份 512 × 9216 的临时结果。
+    // 仅残差融合路径有两份独立的输入。融合 gate/up 时只需一份乘积缓冲。
     const bool full = add && down && n == 512;
-    ggml_cuda_pool_alloc<int32_t> acc(ctx.pool(), (full ? 1 : 2) * ld * 9216);
+    const bool wide = add && down && n > 352 && n <= 384;
+    ggml_cuda_pool_alloc<int32_t> acc(ctx.pool(), (full || wide ? 1 : 2) * ld * 9216);
     auto handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, stream));
     // down 存在时，临时 A8 缓冲区有 9216 列，足够放两份各 2560 列的输入。
@@ -1143,10 +1154,14 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
         GGML_ASSERT(down);
         nvl_launch_norm(stream, add, glu->src[0]->src[1], weights, a.get(), scales.get());
     }
-    // 只有融合残差路径同时保留两组独立量化的输入，ld 包含每组的对齐填充。
+    // 第二路输入从 ld 行开始，尺度从实际 n 行开始。
     if (full) {
-        nvl_ffn512<<<dim3(4, 72), 512, 0, stream>>>(
-            weights[0]->q, weights[1]->q, a.get(), weights[0]->d, weights[1]->d, scales.get(), (float4 *) acc.get());
+        nvl_ffn512<true><<<dim3(4, 72), 512, 0, stream>>>(
+            weights[0]->q, weights[1]->q, a.get(), weights[0]->d, weights[1]->d, scales.get(), (float4 *) acc.get(), n, ld);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (wide) {
+        nvl_ffn512<false><<<dim3(3, 72), 512, 0, stream>>>(
+            weights[0]->q, weights[1]->q, a.get(), weights[0]->d, weights[1]->d, scales.get(), (float4 *) acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
     } else if (add && n <= 112) {
         auto pair = n <= 80 ? nvl_dual_gate<80> : n <= 96 ? nvl_dual_gate<96> : nvl_dual_gate<112>;
@@ -1161,7 +1176,7 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
         nvl_dual_gate<96><<<dim3((n + 95) / 96, 72, 2), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
-    } else if (add && ((n > 208 && n <= 224) || (n > 288 && n <= 336) || (n > 384 && n <= 400))) {
+    } else if (add && ((n > 208 && n <= 224) || (n > 288 && n <= 336) || (n > 384 && n <= 448))) {
         // 每块复用一份权重，避开补到下一个 128 边界以及单独启动余列内核。
         nvl_dual_gate<112><<<dim3((n + 111) / 112, 72, 2), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
@@ -1194,7 +1209,7 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
         auto * xd = scales.get() + 2*n;
         auto * dst = (float *) down->data;
         const auto & w = *weights[2];
-        if (full) {
+        if (full || wide) {
             nvl_pair_quant<true><<<n, nvl_pair_threads, 0, stream>>>(
                 acc.get(), nullptr, nullptr, nullptr, nullptr, nullptr, w.inv_s, a.get(), xd);
         } else {
