@@ -530,49 +530,49 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 }
 
 #if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-// 每个 warp 将同一份 Q 同时用于本分片连续两轮的 K。两个点积分别按原维度顺序累加。
+// 每个 warp 将同一份 Q 同时用于本分片连续四轮的 K。各点积分别按原维度顺序累加。
 // 这里只合并点积，后面的掩码、softmax、V 累加及分片归约仍逐轮执行。
-static __device__ __forceinline__ void nvl_fa_kq_pair(
-        const float * q, const half2 * k, float * tile, int stride, int first, int second, int limit,
-        float (&scores)[2][4]) {
+static __device__ __forceinline__ void nvl_fa_kq_group(
+        const float * q, const half2 * k, float * tile, int stride, int first, int step, int limit,
+        float (&scores)[4][4]) {
     const int lane = threadIdx.x;
     const int tid  = threadIdx.y * 32 + lane;
-    const int row  = tid / 4;
-    const int key  = (row < 32 ? first : second) + row % 32;
-
-#pragma unroll 1
-    for (int d = 0; d < 256; d += 32) {
-        // 末轮可能只剩一片，不读取超出实际遮罩边界的历史 K。
-        const int off = (tid % 4) * 4;
+    // 256 个线程每两个装载一行的 16 个 FP16 值。共享内存每行补 4 个 float。
+    const int row = tid / 2;
+    const int key = first + (row / 32) * step + row % 32;
+#pragma unroll 2
+    for (int d = 0; d < 256; d += 16) {
+        const int off = (tid % 2) * 4;
         __align__(16) half2 values[4] = {};
+        // 遮罩裁剪后末组可能不足四轮，缺少的行不读全局内存。
         if (key < limit) {
             ggml_cuda_memcpy_1<16>(values, k + int64_t(key) * stride + d / 2 + off);
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float2 f = __half22float2(values[i]);
-            ggml_cuda_memcpy_1<8>(tile + row * 36 + 2 * (off + i), &f);
+            ggml_cuda_memcpy_1<8>(tile + row * 20 + 2 * (off + i), &f);
         }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 32; i += 4) {
-            float4 x, z;
-            ggml_cuda_memcpy_1<16>(&x, tile + lane * 36 + i);
-            ggml_cuda_memcpy_1<16>(&z, tile + (lane + 32) * 36 + i);
+        for (int i = 0; i < 16; i += 4) {
+            float4 x[4];
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                ggml_cuda_memcpy_1<16>(&x[z], tile + (lane + 32 * z) * 20 + i);
+            }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float4 y;
                 ggml_cuda_memcpy_1<16>(&y, q + (threadIdx.y * 4 + j) * 256 + d + i);
-                float & a = scores[0][j];
-                float & b = scores[1][j];
-                a += x.x * y.x;
-                a += x.y * y.y;
-                a += x.z * y.z;
-                a += x.w * y.w;
-                b += z.x * y.x;
-                b += z.y * y.y;
-                b += z.z * y.z;
-                b += z.w * y.w;
+#pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    float & a = scores[z][j];
+                    a += x[z].x * y.x;
+                    a += x[z].y * y.y;
+                    a += x[z].z * y.z;
+                    a += x[z].w * y.w;
+                }
             }
         }
         __syncthreads();
@@ -829,7 +829,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false, bool pair_k = false> // D == head size
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false, bool group_k = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_tile_get_occupancy(type_K, type_V, DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_tile(
         const float2 * Q_ptr,
@@ -979,7 +979,7 @@ static __global__ void flash_attn_tile(
     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #else
     __shared__ float Q_tmp[ncols * DKQ];
-    __shared__ float KV_tmp[pair_k ? 64 * 36 : nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+    __shared__ float KV_tmp[group_k ? 128 * 20 : nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
     __shared__ float KQ[ncols * nbatch_fa];
     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #endif // FAST_FP16_AVAILABLE
@@ -1044,15 +1044,16 @@ static __global__ void flash_attn_tile(
     const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
 #if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-    if constexpr (pair_k) {
+    if constexpr (group_k) {
         static_assert(ncols1 == 16 && ncols2 == 2 && nbatch_fa == 32 && nbatch_K == 64 && cpw == 4);
         static_assert(DKQ == 256 && DV == 256 && !use_kv_rows && !use_sparse && !bias_indexed);
         const int step = gridDim.y * 32;
-        for (int k = blockIdx.y * 32; k < k_VKQ_max; k += 2 * step) {
-            float scores[2][4] = {};
-            nvl_fa_kq_pair(Q_tmp, K_h2, KV_tmp, stride_K2, k, k + step, k_VKQ_max, scores);
-#pragma unroll
-            for (int z = 0; z < 2; ++z) {
+        for (int k = blockIdx.y * 32; k < k_VKQ_max; k += 4 * step) {
+            float scores[4][4] = {};
+            nvl_fa_kq_group(Q_tmp, K_h2, KV_tmp, stride_K2, k, step, k_VKQ_max, scores);
+            // 保持分片内的顺序，限制展开以免四份 V 更新同时占用寄存器。
+#pragma unroll 1
+            for (int z = 0; z < 4; ++z) {
                 if (k + z * step < k_VKQ_max) {
                     flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, false, false, false, false>(
                         Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2,
