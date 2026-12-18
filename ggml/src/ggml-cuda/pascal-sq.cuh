@@ -15,10 +15,10 @@
 enum class nvl_w8_layout { linear, blocked, transposed };
 
 static __host__ __device__ constexpr nvl_w8_layout nvl_weight_layout(int K, int M) {
-    if (K == 2560 && (M == 8192 || M == 4096)) {
+    if ((K == 2560 && (M == 8192 || M == 4096)) || (M == 2560 && (K == 4096 || K == 9216))) {
         return nvl_w8_layout::blocked;
     }
-    if ((K == 9216 && M == 2560) || (K == 2560 && M == 9216)) {
+    if (K == 2560 && M == 9216) {
         return nvl_w8_layout::transposed;
     }
     return nvl_w8_layout::linear;
@@ -490,18 +490,19 @@ static void nvl_launch_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const i
     nvl_dp112_calls += T == 112;
 }
 
-// 中等长度后缀按投影选择宽度。只有 down 是 9216 输入，不能把另一种 2560 输出投影混入。
+// 中等长度后缀的输入投影。
 template<int M>
 static void nvl_launch_mid(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
                            const float * xd, int N) {
-    constexpr int K = M == 2560 ? 9216 : 2560;
+    static_assert(M == 1024 || M == 4096 || M == 8192);
+    constexpr int K = 2560;
     constexpr auto layout = nvl_weight_layout(K, M);
     if (N <= 160) {
         nvl_launch_dp4a<80, layout, false, M, K>(stream, e, x, out, xd, N);
     } else if constexpr (M == 1024) {
         nvl_launch_dp4a<64, layout, false, M, K>(stream, e, x, out, xd, N);
     } else if (N <= 192) {
-        nvl_launch_dp4a<M == 2560 ? 96 : 64, layout, false, M, K>(stream, e, x, out, xd, N);
+        nvl_launch_dp4a<64, layout, false, M, K>(stream, e, x, out, xd, N);
     } else if constexpr (M == 4096) {
         nvl_launch_dp4a<56, layout, true, M, K>(stream, e, x, out, xd, N);
     } else {
@@ -517,6 +518,29 @@ static __global__ __launch_bounds__(256, 2) void nvl_full_dp4a(
     nvl_dp4a_tile<T, nvl_weight_layout(K, M), false, false, Unroll>(w, x, out, wd, xd, M, 512, K);
 }
 
+// 注意力输出和 FFN 下投影按 128 个输出通道打包。两者共用一套列分块，
+// 不保留第二份线性权重，非整块也必须走分块内核。
+template<int K>
+static void nvl_launch_output(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
+                              const float * xd, int N) {
+    constexpr auto layout = nvl_weight_layout(K, 2560);
+    static_assert(layout == nvl_w8_layout::blocked);
+    if (N == 512) {
+        nvl_full_dp4a<2560, K, 128, 4><<<dim3(4, 20), 256, 0, stream>>>(e.q, x, out, e.d, xd);
+    } else if ((N > 128 && N <= 160) || (N > 288 && N <= 320)) {
+        nvl_launch_dp4a<80, layout, false, 2560, K>(stream, e, x, out, xd, N);
+    } else if (N > 160 && N <= 192) {
+        nvl_launch_dp4a<K == 4096 ? 64 : 96, layout, false, 2560, K>(stream, e, x, out, xd, N);
+    } else if ((N > 192 && N <= 224) || (N > 384 && N <= 448)) {
+        nvl_launch_dp4a<112, layout, false, 2560, K>(stream, e, x, out, xd, N);
+    } else if ((N > 256 && N <= 288) || (N > 320 && N <= 384) || (N > 448 && N <= 480)) {
+        nvl_launch_dp4a<96, layout, false, 2560, K>(stream, e, x, out, xd, N);
+    } else {
+        nvl_launch_dp4a<128, layout, false, 2560, K>(stream, e, x, out, xd, N);
+    }
+    ++nvl_blocked_calls;
+}
+
 // 只有 blocked 专用布局要求所有宽度走 DP4A。其余布局在非目标宽度继续使用 cuBLAS。
 static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
                         const float * xd, int N) {
@@ -526,8 +550,10 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
         return false;
     }
     // 只对已验证的 K/M 组合换分块，其余布局仍交给 cuBLAS。
-    if (N == 512 && K == 4096 && M == 2560) {
-        nvl_full_dp4a<2560, 4096, 128, 4><<<dim3(4, 20), 256, 0, stream>>>(e.q, x, out, e.d, xd);
+    if (M == 2560 && K == 4096) {
+        nvl_launch_output<4096>(stream, e, x, out, xd, N);
+    } else if (M == 2560 && K == 9216) {
+        nvl_launch_output<9216>(stream, e, x, out, xd, N);
     } else if (layout == nvl_w8_layout::blocked) {
         if (N == 512 && M == 8192) {
             nvl_full_dp4a<8192, 2560, 128, 2><<<dim3(4, 64), 256, 0, stream>>>(e.q, x, out, e.d, xd);
@@ -578,32 +604,6 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
             nvl_launch_dp4a<128, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
         }
         ++nvl_blocked_calls;
-    } else if (K == 9216 && M == 2560 && ((N > 128 && N <= 224) || (N > 256 && N <= 384))) {
-        if (N <= 224) {
-            nvl_launch_mid<2560>(stream, e, x, out, xd, N);
-        } else if (N <= 320) {
-            nvl_launch_dp4a<80, nvl_w8_layout::transposed, false, 2560, 9216>(stream, e, x, out, xd, N);
-        } else {
-            nvl_launch_dp4a<96, nvl_w8_layout::transposed, false, 2560, 9216>(stream, e, x, out, xd, N);
-        }
-        ++nvl_transposed_calls;
-    } else if (K == 4096 && M == 2560 && N >= 256 && N <= 384) {
-        // 输出投影为行连续布局。256 列正好用两块，较长输入用四块，保持缩放顺序。
-        if (N == 256) {
-            nvl_launch_dp4a<128, nvl_w8_layout::linear, false, 2560, 4096>(stream, e, x, out, xd, N);
-        } else if (N <= 320) {
-            nvl_launch_dp4a<80, nvl_w8_layout::linear, false, 2560, 4096>(stream, e, x, out, xd, N);
-        } else {
-            nvl_launch_dp4a<96, nvl_w8_layout::linear, false, 2560, 4096>(stream, e, x, out, xd, N);
-        }
-    } else if (K == 4096 && M == 2560 && ((N >= 128 && N <= 224) || (N > 384 && N <= 448))) {
-        if (N > 128 && N <= 160) {
-            nvl_launch_dp4a<80, nvl_w8_layout::linear>(stream, e, x, out, xd, N);
-        } else if ((N > 192 && N <= 224) || N > 384) {
-            nvl_launch_dp4a<112, nvl_w8_layout::linear>(stream, e, x, out, xd, N);
-        } else {
-            nvl_launch_dp4a<64, nvl_w8_layout::linear>(stream, e, x, out, xd, N);
-        }
     } else if (K == 2560 && M == 1024 && N >= 128 && N <= 512) {
         if (N > 128 && N <= 224) {
             nvl_launch_mid<1024>(stream, e, x, out, xd, N);
@@ -1096,7 +1096,8 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
 
     // 必须先确认两份 SQ 权重均已就绪。校准和首次打包仍走原路径。
     std::lock_guard<std::mutex> guard(nvl_w8_lock);
-    if (down && (down->src[1] != glu || !ggml_are_same_shape(down, x))) {
+    if (down && (down->src[1] != glu || !ggml_are_same_shape(down, x) ||
+                 reinterpret_cast<uintptr_t>(down->data) % 16 != 0)) {
         return false;
     }
     const nvl_w8_entry * weights[3];
@@ -1118,8 +1119,7 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     const int n = x->ne[1], ld = (n + 3) / 4 * 4;
     ggml_cuda_pool_alloc<int8_t>  a(ctx.pool(), ld * (down ? 9216 : 2560));
     ggml_cuda_pool_alloc<float>   scales(ctx.pool(), (down ? 3 : 2) * n);
-    // 仅残差融合路径有两份独立的输入。满块只需一份 512 × 9216 的临时结果，
-    // 整行量化读完后，此缓冲区仍足以容纳下投影的 512 × 2560 个整数。
+    // 仅残差融合路径有两份独立的输入。满块只需一份 512 × 9216 的临时结果。
     const bool full = add && down && n == 512;
     ggml_cuda_pool_alloc<int32_t> acc(ctx.pool(), (full ? 1 : 2) * ld * 9216);
     auto handle = ctx.cublas_handle();
@@ -1185,12 +1185,7 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
                 scales.get(), scales.get() + n, w.inv_s, a.get(), xd);
         }
         CUDA_CHECK(cudaGetLastError());
-        // 中间值已读完，同一条流复用它们的缓冲区。
-        if (!nvl_try_dp4a(stream, w, a.get(), dst, xd, n)) {
-            nvl_w8_gemm(handle, stream, w, a.get(), acc.get(), n, ld);
-            nvl_w8_rescale_transpose<<<dim3((n + 31) / 32, 80), dim3(32, 8), 0, stream>>>(
-                acc.get(), dst, w.d, xd, 2560, n, ld);
-        }
+        nvl_launch_output<9216>(stream, w, a.get(), dst, xd, n);
         ++nvl_pair_down_calls;
     } else {
         nvl_pair_output<<<dim3((n + 31) / 32, 9216 / 32), dim3(32, 8), 0, stream>>>(
