@@ -530,43 +530,50 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 }
 
 #if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-// 每个 warp 将同一份 Q 同时用于本分片连续四轮的 K。各点积分别按原维度顺序累加。
+// 每个 warp 将同一份 Q 同时用于本分片连续两轮或四轮的 K。各点积分别按原维度顺序累加。
 // 这里只合并点积，后面的掩码、softmax、V 累加及分片归约仍逐轮执行。
+template<int segments>
 static __device__ __forceinline__ void nvl_fa_kq_group(
         const float * q, const half2 * k, float * tile, int stride, int first, int step, int limit,
         float (&scores)[4][4]) {
+    static_assert(segments == 2 || segments == 4);
+    // 256 个线程协作装载 segments × 32 行，每个线程各读 8 个 FP16。
+    constexpr int lanes_per_row = 8 / segments;
+    constexpr int width = 8 * lanes_per_row;
+    constexpr int pitch = width + 4;
+    static_assert(segments * 32 * pitch <= 128 * 20, "K tile exceeds shared storage");
+
     const int lane = threadIdx.x;
     const int tid  = threadIdx.y * 32 + lane;
-    // 256 个线程每两个装载一行的 16 个 FP16 值。共享内存每行补 4 个 float。
-    const int row = tid / 2;
+    const int row = tid / lanes_per_row;
     const int key = first + (row / 32) * step + row % 32;
 #pragma unroll 2
-    for (int d = 0; d < 256; d += 16) {
-        const int off = (tid % 2) * 4;
+    for (int d = 0; d < 256; d += width) {
+        const int off = (tid % lanes_per_row) * 4;
         __align__(16) half2 values[4] = {};
-        // 遮罩裁剪后末组可能不足四轮，缺少的行不读全局内存。
+        // 遮罩裁剪后末组可能不满，缺少的行不读全局内存。
         if (key < limit) {
             ggml_cuda_memcpy_1<16>(values, k + int64_t(key) * stride + d / 2 + off);
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float2 f = __half22float2(values[i]);
-            ggml_cuda_memcpy_1<8>(tile + row * 20 + 2 * (off + i), &f);
+            ggml_cuda_memcpy_1<8>(tile + row * pitch + 2 * (off + i), &f);
         }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 16; i += 4) {
-            float4 x[4];
+        for (int i = 0; i < width; i += 4) {
+            float4 x[segments];
 #pragma unroll
-            for (int z = 0; z < 4; ++z) {
-                ggml_cuda_memcpy_1<16>(&x[z], tile + (lane + 32 * z) * 20 + i);
+            for (int z = 0; z < segments; ++z) {
+                ggml_cuda_memcpy_1<16>(&x[z], tile + (lane + 32 * z) * pitch + i);
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float4 y;
                 ggml_cuda_memcpy_1<16>(&y, q + (threadIdx.y * 4 + j) * 256 + d + i);
 #pragma unroll
-                for (int z = 0; z < 4; ++z) {
+                for (int z = 0; z < segments; ++z) {
                     float & a = scores[z][j];
                     a += x[z].x * y.x;
                     a += x[z].y * y.y;
@@ -1045,12 +1052,18 @@ static __global__ void flash_attn_tile(
         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
 #if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
     if constexpr (group_k) {
-        static_assert(ncols1 == 16 && ncols2 == 2 && nbatch_fa == 32 && nbatch_K == 64 && cpw == 4);
+        static_assert((ncols1 == 16 && ncols2 == 2) || (ncols1 == 8 && ncols2 == 4));
+        static_assert(nwarps == 8 && nbatch_fa == 32 && nbatch_K == 64 && cpw == 4);
         static_assert(DKQ == 256 && DV == 256 && !use_kv_rows && !use_sparse && !bias_indexed);
         const int step = gridDim.y * 32;
         for (int k = blockIdx.y * 32; k < k_VKQ_max; k += 4 * step) {
             float scores[4][4] = {};
-            nvl_fa_kq_group(Q_tmp, K_h2, KV_tmp, stride_K2, k, step, k_VKQ_max, scores);
+            // 8×4 常规块的最后一组只剩一或两段时，改为 32 维装载，减少空段点积。
+            if (ncols1 == 8 && k + 2 * step >= k_VKQ_max) {
+                nvl_fa_kq_group<2>(Q_tmp, K_h2, KV_tmp, stride_K2, k, step, k_VKQ_max, scores);
+            } else {
+                nvl_fa_kq_group<4>(Q_tmp, K_h2, KV_tmp, stride_K2, k, step, k_VKQ_max, scores);
+            }
             // 保持分片内的顺序，限制展开以免四份 V 更新同时占用寄存器。
 #pragma unroll 1
             for (int z = 0; z < 4; ++z) {
@@ -1401,6 +1414,12 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
                 constexpr int cols = 32;
                 const int warps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, cols, cc) / 32;
                 const int step = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols, cc);
+                if (Q->ne[1] >= 64 && K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 &&
+                        reinterpret_cast<uintptr_t>(K->data) % 16 == 0) {
+                    auto grouped = flash_attn_tile<DKQ, DV, 8, 4, false, false, type_K, type_V, false, false, true>;
+                    launch_fattn<DV, 8, 4, half2, half2, 32>(ctx, dst, grouped, warps, 0, step, true, true, false, false, 32);
+                    return;
+                }
                 auto kernel = flash_attn_tile<DKQ, DV, 8, 4, false, false, type_K, type_V, false>;
                 launch_fattn<DV, 8, 4, half2, half2, 32>(ctx, dst, kernel, warps, 0, step, true, true, false, false, 32);
                 return;
