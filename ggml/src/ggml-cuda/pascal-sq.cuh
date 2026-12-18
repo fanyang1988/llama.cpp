@@ -486,6 +486,25 @@ static void nvl_launch_mid(cudaStream_t stream, const nvl_w8_entry & e, const in
     }
 }
 
+// 短后缀按实际输入投影形状实例化，避免在 K 循环中重复计算动态跨度。
+template<int M>
+static void nvl_launch_short_input(cudaStream_t stream, const nvl_w8_entry & e, const int8_t * x, float * out,
+                                   const float * xd, int n) {
+    static_assert(M == 4096 || M == 8192);
+    constexpr auto layout = nvl_w8_layout::blocked;
+    if (n <= 80) {
+        nvl_launch_dp4a<80, layout, false, M>(stream, e, x, out, xd, n);
+    } else if (n <= 96) {
+        nvl_launch_dp4a<96, layout, false, M>(stream, e, x, out, xd, n);
+    } else if (n <= 112) {
+        nvl_launch_dp4a<112, layout, false, M>(stream, e, x, out, xd, n);
+    } else if constexpr (M == 4096) {
+        nvl_launch_dp4a<128, layout, false, M>(stream, e, x, out, xd, n);
+    } else {
+        nvl_launch_dp4a<64, layout, false, M>(stream, e, x, out, xd, n);
+    }
+}
+
 // 满块无需尾列判断，注意力输出投影也直接写回缩放后的 FP32，省去 INT32 暂存和转置。
 template<int M, int K, int T, int Unroll>
 static __global__ __launch_bounds__(256, 2) void nvl_full_dp4a(
@@ -499,6 +518,92 @@ static __global__ __launch_bounds__(256, 2) void nvl_ffn_down_2x80(
     nvl_dp4a_tile<80, nvl_w8_layout::blocked, false, false, 2>(w, x, out, wd, xd, 2560, n, 9216);
 }
 
+// 2560 行短投影沿通道拆成 40 块，每块处理 64 个通道和全部 token。
+// 各线程计算 4 个通道、5–8 个 token，整组只需加载一次权重。
+// 两块分别读取原 128 通道权重块的前后半段，不需重新打包。
+template<int K, int T>
+static __global__ __launch_bounds__(256, 2) void nvl_output64(
+        const int8_t * __restrict__ w, const int8_t * __restrict__ x, float * __restrict__ out,
+        const float * __restrict__ wd, const float * __restrict__ xd, int n) {
+    static_assert(K == 4096 || K == 9216);
+    static_assert(T == 80 || T == 96 || T == 112 || T == 128);
+    constexpr int M = 2560, J = T / 16;
+    const int t = threadIdx.x, row = t / 2, q = (t % 2) * 4;
+    const int m0 = blockIdx.y * 64;
+    const int u = t % 2 + 2 * (t / 32), v = row % 16;
+    __shared__ __align__(16) int sw[2][8][68], sx[2][8][T + 4];
+    int acc[J][4] = {};
+    int4 a, b;
+    auto load = [&](int k) {
+        if (t < 128) {
+            const int off = (m0 / 128) * 128 * K + (m0 % 128) * 4 + k * 128;
+            a = ((const int4 *) (w + off))[(t / 16) * 32 + t % 16];
+        }
+        b = row < n ? *(const int4 *) (x + row * K + k + 4 * q) : make_int4(0, 0, 0, 0);
+    };
+    auto stage = [&](int p) {
+        if (t < 128) {
+            *(int4 *) &sw[p][t / 16][4 * (t % 16)] = a;
+        }
+        if (row < T) {
+            sx[p][q + 0][row] = b.x;
+            sx[p][q + 1][row] = b.y;
+            sx[p][q + 2][row] = b.z;
+            sx[p][q + 3][row] = b.w;
+        }
+    };
+    load(0);
+    stage(0);
+#pragma unroll 2
+    for (int kb = 0; kb < K; kb += 32) {
+        const int p = (kb / 32) & 1;
+        __syncthreads();
+        if (kb + 32 < K) {
+            load(kb + 32);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int4 a4 = *(const int4 *) &sw[p][k][4 * u];
+            const int wr[] = { a4.x, a4.y, a4.z, a4.w };
+            int xr[J];
+#pragma unroll
+            for (int j = 0; j < J / 4 * 4; j += 4) {
+                const int4 b4 = *(const int4 *) &sx[p][k][4 * v + j * 16];
+                xr[j + 0] = b4.x;
+                xr[j + 1] = b4.y;
+                xr[j + 2] = b4.z;
+                xr[j + 3] = b4.w;
+            }
+#pragma unroll
+            for (int j = J / 4 * 4; j < J; ++j) {
+                xr[j] = sx[p][k][j * 16 + v];
+            }
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc[j][i] = __dp4a(wr[i], xr[j], acc[j][i]);
+                }
+            }
+        }
+        if (kb + 32 < K) {
+            stage(p ^ 1);
+        }
+    }
+    const int m = m0 + 4 * u;
+    const float4 d = *(const float4 *) (wd + m);
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int r = j < J / 4 * 4 ? 4 * v + (j / 4) * 64 + j % 4 : j * 16 + v;
+        if (r < n) {
+            const float s = xd[r];
+            *(float4 *) (out + r * M + m) = make_float4(
+                float(acc[j][0]) * d.x * s, float(acc[j][1]) * d.y * s,
+                float(acc[j][2]) * d.z * s, float(acc[j][3]) * d.w * s);
+        }
+    }
+}
+
 // 注意力输出和 FFN 下投影按 128 个输出通道打包。两者共用一套列分块，
 // 不保留第二份线性权重，非整块也必须走分块内核。
 template<int K>
@@ -508,16 +613,14 @@ static void nvl_launch_output(cudaStream_t stream, const nvl_w8_entry & e, const
     static_assert(layout == nvl_w8_layout::blocked);
     if (N == 512) {
         nvl_full_dp4a<2560, K, 128, 4><<<dim3(4, 20), 256, 0, stream>>>(e.q, x, out, e.d, xd);
-    } else if (N == 64 || (K == 9216 && N <= 112)) {
-        // FFN 下投影的 65–112 列使用两个 256 线程块，K 步长从 16 增至 32。
-        // 尾列由原有的加载和写回边界保护，4096 维输出投影仍用紧凑块。
-        nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
-    } else if (N < 97) {
-        nvl_launch_dp4a<48, layout, true, 2560, K>(stream, e, x, out, xd, N);
-    } else if (N <= 112) {
-        nvl_launch_dp4a<56, layout, true, 2560, K>(stream, e, x, out, xd, N);
+    } else if (N > 64 && N <= (K == 9216 ? 128 : 112)) {
+        auto kernel = N <= 80 ? nvl_output64<K, 80> : N <= 96 ? nvl_output64<K, 96> :
+                      N <= 112 ? nvl_output64<K, 112> : nvl_output64<K, 128>;
+        kernel<<<dim3(1, 40), 256, 0, stream>>>(e.q, x, out, e.d, xd, N);
+        nvl_dp80_calls  += N <= 80;
+        nvl_dp96_calls  += N > 80 && N <= 96;
+        nvl_dp112_calls += N > 96 && N <= 112;
     } else if (N <= 128) {
-        // 两个 64 列块让 2560 通道投影从 20 个线程块增加到 40 个。
         nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else if (K == 9216 && N > 128 && N <= 160) {
         nvl_ffn_down_2x80<<<dim3(2, 20), 256, 0, stream>>>(e.q, x, out, e.d, xd, N);
@@ -561,17 +664,13 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
             ++nvl_dp64_calls;
         } else if (N <= 64) {
             nvl_launch_dp4a<64, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if (N <= 80) {
-            nvl_launch_dp4a<80, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if (N <= 96) {
-            nvl_launch_dp4a<96, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if (N <= 112) {
-            nvl_launch_dp4a<112, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
-        } else if (N == 128 || (M == 8192 && N > 112 && N < 128)) {
+        } else if (N == 128 && M == 4096) {
+            nvl_launch_dp4a<64, nvl_w8_layout::blocked, false, 4096>(stream, e, x, out, xd, N);
+        } else if (N <= 128) {
             if (M == 8192) {
-                nvl_launch_dp4a<64, nvl_w8_layout::blocked, false, 8192>(stream, e, x, out, xd, N);
+                nvl_launch_short_input<8192>(stream, e, x, out, xd, N);
             } else {
-                nvl_launch_dp4a<64, nvl_w8_layout::blocked, false, 4096>(stream, e, x, out, xd, N);
+                nvl_launch_short_input<4096>(stream, e, x, out, xd, N);
             }
         } else if (M == 8192 && N > 128 && N <= 144) {
             nvl_launch_dp4a<72, nvl_w8_layout::blocked, true, 8192>(stream, e, x, out, xd, N);
@@ -867,28 +966,33 @@ static __global__ void nvl_pair_output(const int32_t * gate, const int32_t * up,
 // 9216 个通道，每个线程分三轮各处理四个通道。
 static constexpr int nvl_pair_threads = 768;
 
-// 每块同时处理 128 个 token 和 128 个通道。gate、up 各用自己的
-// 平滑权重和 A8 输入，保留两路整数累加器，只将逐点乘积交给下投影的整行量化。
+// 每块处理 128 个 token。满块用 256 线程覆盖 64 个通道，尾块保留 128 通道。
+// gate、up 各有独立的平滑权重和 A8 输入，只将逐点乘积交给下投影的整行量化。
 template<bool full, bool short_tile = false>
-static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
+static __global__ __launch_bounds__(full ? 256 : 512, full ? 2 : 1) void nvl_ffn512(
         const int8_t * __restrict__ gate, const int8_t * __restrict__ up,
         const int8_t * __restrict__ inputs,
         const float * __restrict__ gd, const float * __restrict__ ud,
         const float * __restrict__ scales, float4 * __restrict__ out, int cols, int ld) {
     constexpr int K = 2560, M = 9216;
-    __shared__ __align__(16) int sw[2][8][260], sx[2][8][260];
-    const int t = threadIdx.x, lane = t & 255, side = t >> 8;
+    constexpr int C = full ? 64 : 128;
+    __shared__ __align__(16) int sw[2][8][2*C + 4], sx[2][8][260];
+    const int t = threadIdx.x, lane = t % (2*C), side = t / (2*C);
     // 最后一个非满块向前覆盖，保持主循环完全向量化，只写未覆盖的列。
-    const int m0 = blockIdx.y * 128, first = blockIdx.x * 128;
+    const int m0 = blockIdx.y * C, first = blockIdx.x * 128;
     static_assert(!full || !short_tile);
     const int n0 = short_tile ? 0 : full ? first : min(first, cols - 128);
-    const int u = t % 2 + 2 * ((t / 32) % 8), v = (t / 2) % 16 + 16 * (t / 256);
+    // 满块把线程分为 8 组通道和 32 组 token，每个线程计算两路 8×4 的点积。
+    const int u = t % 2 + 2 * (full ? t / 64 : (t / 32) % 8);
+    const int v = full ? (t / 2) % 32 : (t / 2) % 16 + 16 * side;
     const int8_t * mat = side ? up : gate;
-    int4 w, x;
+    int4 w, x, x_up;
     auto load = [&](int k) {
         w = ((const int4 *) (mat + k*M + m0*32))[lane];
         if constexpr (full) {
-            x = ((const int4 *)(inputs + side*512*K + k*512 + n0*32))[lane];
+            const int8_t * src = inputs + k*512 + n0*32;
+            x    = ((const int4 *) src)[t];
+            x_up = ((const int4 *) (src + 512*K))[t];
         } else {
             // 短块不足 128 列时不能读取对齐区外的输入。
             x = !short_tile || lane/2 < cols
@@ -897,10 +1001,11 @@ static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
         }
     };
     auto stage = [&](int p) {
-        *(int4 *) &sw[p][(lane/8)%8][128*side + 32*(lane/64) + 4*(lane%8)] = w;
+        *(int4 *) &sw[p][(lane/8)%8][C*side + 32*(lane/64) + 4*(lane%8)] = w;
         const int col = 128*side + lane/2, q = 4*(lane%2);
         if constexpr (full) {
-            *(int4 *) &sx[p][lane%8][128*side+4*(lane/8)] = x;
+            *(int4 *) &sx[p][t%8][4*(t/8)] = x;
+            *(int4 *) &sx[p][t%8][128 + 4*(t/8)] = x_up;
         } else {
             sx[p][q + 0][col] = x.x;
             sx[p][q + 1][col] = x.y;
@@ -925,8 +1030,8 @@ static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
             }
 #pragma unroll
             for (int b = 0; b < 2; ++b) {
-                const int4 g = *(const int4 *) &sw[p][k][128*b + u*4];
-                const int4 h = *(const int4 *) &sw[p][k][128*b + u*4 + 64];
+                const int4 g = *(const int4 *) &sw[p][k][C*b + u*4];
+                const int4 h = *(const int4 *) &sw[p][k][C*b + u*4 + C/2];
                 const int4 a = *(const int4 *) &sx[p][k][128*b + v*4];
                 const int ww[] = {g.x, g.y, g.z, g.w, h.x, h.y, h.z, h.w};
                 const int aa[] = {a.x, a.y, a.z, a.w};
@@ -942,7 +1047,7 @@ static __global__ __launch_bounds__(512, 1) void nvl_ffn512(
     }
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        const int m = m0 + u*4 + r*64;
+        const int m = m0 + u*4 + r*(C/2);
         const float4 g = *(const float4 *) (gd + m), h = *(const float4 *) (ud + m);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1137,7 +1242,7 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     nvl_panel32_calls += 2;
     // 第二路输入从 ld 行开始，尺度从实际 n 行开始。
     if (full) {
-        nvl_ffn512<true><<<dim3(4, 72), 512, 0, stream>>>(
+        nvl_ffn512<true><<<dim3(4, 144), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), weights[0]->d, weights[1]->d, scales.get(), (float4 *) acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
     } else if (short_tile) {
