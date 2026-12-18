@@ -347,14 +347,14 @@ static __global__ __launch_bounds__(256, 2) void nvl_dual_gate(
 }
 
 // 129–176 列在一个线程块内覆盖全部 token，两路投影各读一次对应的权重。
-// 160 和 176 列减半通道数，避免每线程保留 80 或 88 个整数累加器。
+// 144/160 列每个线程处理 4+2 个通道，176 列只处理 4 个，避免累加器溢出。
 template<int T>
 static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
         const int8_t * __restrict__ gate, const int8_t * __restrict__ up,
         const int8_t * __restrict__ input, int32_t * __restrict__ acc, int n, int ld) {
     static_assert(T == 144 || T == 160 || T == 176);
     constexpr int M = 9216, K = 2560;
-    constexpr int channels = T == 144 ? 128 : 64;
+    constexpr int channels = T == 176 ? 64 : 96;
     constexpr int H = channels / 16, J = T / 16;
     const int b = blockIdx.z, m0 = blockIdx.y * channels;
     // 337–352 列按两个 176 列块计算，第二块仍有至少 161 个有效 token。
@@ -367,27 +367,22 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
     const int t = threadIdx.x, row = t/2, q = (t%2)*4;
     const int u = t%2 + 2*(t/32), v = (t/2)%16;
     __shared__ __align__(16) int sw[2][8][channels + 4], sx[2][8][T + 4];
-    int sums[H][J] = {};
+    // 前四个 warp 读取 64 通道，另两个 warp 读取相邻的 32 通道。
+    const int wi = t < 128 ? t/16 : (t-128)/8;
+    const int wj = t < 128 ? t%16 : 16 + t%8;
+    int sums[J][H] = {};
     int4 wa, xa, xb;
     auto load = [&](int k) {
         if (t < channels*2) {
-            constexpr int group = channels / 4;
-            const int * src = (const int *) (w + (k + (t/group)*4)*M + m0 + 4*(t%group));
+            const int * src = (const int *) (w + (k + wi*4)*M + m0 + 4*wj);
             wa = make_int4(src[0], src[M/4], src[M/2], src[3*M/4]);
-            if constexpr (T == 144) {
-                wa = nvl_dp4a_interleave(wa);
-            }
         }
         xa = *(const int4 *) (x + row*K + k + q*4);
         xb = row+128 < n ? *(const int4 *) (x + (row+128)*K + k + q*4) : make_int4(0, 0, 0, 0);
     };
     auto stage = [&](int p) {
         if (t < channels*2) {
-            constexpr int group = channels / 4;
-            if constexpr (T != 144) {
-                wa = nvl_dp4a_interleave(wa);
-            }
-            *(int4 *) &sw[p][t/group][4*(t%group)] = wa;
+            *(int4 *) &sw[p][wi][4*wj] = nvl_dp4a_interleave(wa);
         }
         sx[p][q+0][row] = xa.x;
         sx[p][q+1][row] = xa.y;
@@ -411,20 +406,17 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
         }
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            // 64 通道块在点积过半时重排下一组权重并写入另一缓冲区。
-            if constexpr (T != 144) {
-                if (k == 4 && kb + 32 < K) {
-                    stage(p ^ 1);
-                }
+            if (k == 4 && kb + 32 < K) {
+                stage(p ^ 1);
             }
             const int4 g = *(const int4 *) &sw[p][k][u*4];
-            int4 h = {};
-            if constexpr (H == 8) {
-                h = *(const int4 *) &sw[p][k][u*4+64];
+            int2 h = {};
+            if constexpr (H == 6) {
+                h = *(const int2 *) &sw[p][k][64 + u*2];
             }
             const int4 a = *(const int4 *) &sx[p][k][v*4];
             const int4 z = *(const int4 *) &sx[p][k][v*4+64];
-            const int ww[] = {g.x, g.y, g.z, g.w, h.x, h.y, h.z, h.w};
+            const int ww[] = {g.x, g.y, g.z, g.w, h.x, h.y};
             int xx[J] = {a.x, a.y, a.z, a.w, z.x, z.y, z.z, z.w};
 #pragma unroll
             for (int j = 8; j < J; ++j) {
@@ -434,24 +426,18 @@ static __global__ __launch_bounds__(256, 2) void nvl_narrow_gate(
             for (int j = 0; j < J; ++j) {
 #pragma unroll
                 for (int i = 0; i < H; ++i) {
-                    sums[i][j] = __dp4a(ww[i], xx[j], sums[i][j]);
+                    sums[j][i] = __dp4a(ww[i], xx[j], sums[j][i]);
                 }
-            }
-        }
-        if constexpr (T == 144) {
-            if (kb + 32 < K) {
-                stage(p ^ 1);
             }
         }
     }
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const int r = j < 8 ? v*4 + j%4 + (j/4)*64 : 128 + 16*(j-8) + v;
-        if (r < n) {
-#pragma unroll
-            for (int i = 0; i < H/4; ++i) {
-                *(int4 *) (out + r*M + m0 + u*4 + 64*i) = make_int4(
-                    sums[i*4][j], sums[i*4+1][j], sums[i*4+2][j], sums[i*4+3][j]);
+        if (j < 8 || r < n) {
+            *(int4 *) (out + r*M + m0 + u*4) = make_int4(sums[j][0], sums[j][1], sums[j][2], sums[j][3]);
+            if constexpr (H == 6) {
+                *(int2 *) (out + r*M + m0 + 64 + u*2) = make_int2(sums[j][4], sums[j][5]);
             }
         }
     }
@@ -527,6 +513,9 @@ static void nvl_launch_output(cudaStream_t stream, const nvl_w8_entry & e, const
     static_assert(layout == nvl_w8_layout::blocked);
     if (N == 512) {
         nvl_full_dp4a<2560, K, 128, 4><<<dim3(4, 20), 256, 0, stream>>>(e.q, x, out, e.d, xd);
+    } else if (N == 128) {
+        // 两个 64 列块让 2560 通道投影从 20 个线程块增加到 40 个。
+        nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else if ((N > 128 && N <= 160) || (N > 288 && N <= 320)) {
         nvl_launch_dp4a<80, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else if (N > 160 && N <= 192) {
@@ -560,6 +549,15 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
         } else if (N == 512 && M == 4096) {
             nvl_full_dp4a<4096, 2560, 64, 2><<<dim3(8, 32), 256, 0, stream>>>(e.q, x, out, e.d, xd);
             ++nvl_dp64_calls;
+        } else if (N == 128) {
+            if (M == 8192) {
+                nvl_launch_dp4a<64, nvl_w8_layout::blocked, false, 8192>(stream, e, x, out, xd, N);
+            } else {
+                nvl_launch_dp4a<64, nvl_w8_layout::blocked, false, 4096>(stream, e, x, out, xd, N);
+            }
+        } else if (M == 8192 && N > 160 && N <= 168) {
+            // 3 × 56 覆盖短尾，避免 3 × 64 的无效点积。
+            nvl_launch_dp4a<56, nvl_w8_layout::blocked, true, 8192>(stream, e, x, out, xd, N);
         } else if (N > 128 && N <= 224) {
             if (M == 8192) {
                 nvl_launch_mid<8192>(stream, e, x, out, xd, N);
@@ -1136,7 +1134,7 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
         CUDA_CHECK(cudaGetLastError());
     } else if (add && n > 128 && n <= 176) {
         auto kernel = n <= 144 ? nvl_narrow_gate<144> : n <= 160 ? nvl_narrow_gate<160> : nvl_narrow_gate<176>;
-        kernel<<<dim3(1, n <= 144 ? 72 : 144, 2), 256, 0, stream>>>(
+        kernel<<<dim3(1, n <= 160 ? 96 : 144, 2), 256, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
     } else if (add && ((n > 176 && n <= 192) || (n > 256 && n <= 288))) {
