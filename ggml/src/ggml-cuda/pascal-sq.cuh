@@ -513,6 +513,14 @@ static void nvl_launch_output(cudaStream_t stream, const nvl_w8_entry & e, const
     static_assert(layout == nvl_w8_layout::blocked);
     if (N == 512) {
         nvl_full_dp4a<2560, K, 128, 4><<<dim3(4, 20), 256, 0, stream>>>(e.q, x, out, e.d, xd);
+    } else if (N == 64) {
+        nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
+    } else if (N < 97) {
+        nvl_launch_dp4a<48, layout, true, 2560, K>(stream, e, x, out, xd, N);
+    } else if (N <= 112) {
+        nvl_launch_dp4a<56, layout, true, 2560, K>(stream, e, x, out, xd, N);
+    } else if (N < 128) {
+        nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
     } else if (N == 128) {
         // 两个 64 列块让 2560 通道投影从 20 个线程块增加到 40 个。
         nvl_launch_dp4a<64, layout, false, 2560, K>(stream, e, x, out, xd, N);
@@ -549,6 +557,14 @@ static bool nvl_try_dp4a(cudaStream_t stream, const nvl_w8_entry & e, const int8
         } else if (N == 512 && M == 4096) {
             nvl_full_dp4a<4096, 2560, 64, 2><<<dim3(8, 32), 256, 0, stream>>>(e.q, x, out, e.d, xd);
             ++nvl_dp64_calls;
+        } else if (N <= 64) {
+            nvl_launch_dp4a<64, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
+        } else if (N <= 80) {
+            nvl_launch_dp4a<80, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
+        } else if (N <= 96) {
+            nvl_launch_dp4a<96, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
+        } else if (N <= 112) {
+            nvl_launch_dp4a<112, nvl_w8_layout::blocked>(stream, e, x, out, xd, N);
         } else if (N == 128) {
             if (M == 8192) {
                 nvl_launch_dp4a<64, nvl_w8_layout::blocked, false, 8192>(stream, e, x, out, xd, N);
@@ -765,7 +781,7 @@ static bool nvl_try_w8a8(ggml_backend_cuda_context &           ctx,
     if (ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 || out->type != GGML_TYPE_F32 || !w->buffer ||
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ids || fusion ||
         (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || x->type != GGML_TYPE_F32 || w->ne[1] < 1024 ||
-        x->ne[1] < 128 || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(w) ||
+        x->ne[1] < 64 || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(w) ||
         !ggml_is_contiguous(out) || x->nb[0] != 4) {
         nvl_w8_fallback.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -1081,7 +1097,7 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     const auto * x = glu->src[0]->src[1];
     if (ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
-        x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != 2560 || x->ne[1] < 128 ||
+        x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != 2560 || x->ne[1] < 64 ||
         x->ne[1] > 512 || x->ne[2] != 1 || x->ne[3] != 1 || glu->ne[0] != 9216 || glu->ne[1] != x->ne[1]) {
         return false;
     }
@@ -1131,6 +1147,10 @@ bool nvl_pascal_pair_glu(ggml_backend_cuda_context & ctx, ggml_tensor * glu, ggm
     if (full) {
         nvl_ffn512<<<dim3(4, 72), 512, 0, stream>>>(
             weights[0]->q, weights[1]->q, a.get(), weights[0]->d, weights[1]->d, scales.get(), (float4 *) acc.get());
+        CUDA_CHECK(cudaGetLastError());
+    } else if (add && n <= 112) {
+        auto pair = n <= 80 ? nvl_dual_gate<80> : n <= 96 ? nvl_dual_gate<96> : nvl_dual_gate<112>;
+        pair<<<dim3(1, 72, 2), 256, 0, stream>>>(weights[0]->q, weights[1]->q, a.get(), acc.get(), n, ld);
         CUDA_CHECK(cudaGetLastError());
     } else if (add && n > 128 && n <= 176) {
         auto kernel = n <= 144 ? nvl_narrow_gate<144> : n <= 160 ? nvl_narrow_gate<160> : nvl_narrow_gate<176>;

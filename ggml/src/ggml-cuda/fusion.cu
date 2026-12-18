@@ -307,7 +307,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
 #ifdef NVL_PASCAL_H2O
-    if (cc == 610 && (y->ne[1] < 33 || y->ne[1] >= 128)) {
+    if (cc == 610 && (y->ne[1] < 33 || y->ne[1] >= 64)) {
         return false;
     }
 #endif
@@ -2022,7 +2022,7 @@ static bool nvl_try_gdn_output(ggml_backend_cuda_context & ctx, ggml_cgraph * gr
     auto ** nodes = graph->nodes + i;
     const auto * norm = nodes[0];
     const auto n = norm->ne[2];
-    if (norm->ne[0] != 128 || norm->ne[1] != 32 || n < 128 || n > 512 || norm->ne[3] != 1 ||
+    if (norm->ne[0] != 128 || norm->ne[1] != 32 || n < 64 || n > 512 || norm->ne[3] != 1 ||
             ctx.device != 0 || ggml_cuda_info().devices[ctx.device].cc != 610 ||
             !ggml_can_fuse_subgraph(graph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_VIEW,
                                                 GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 7 }) ||
@@ -2094,7 +2094,7 @@ static int nvl_try_add_rms(ggml_backend_cuda_context & ctx, ggml_cgraph * graph,
     }
 
     // 中间归一化结果只有两个消费者时直接生成两路 A8，不向 mul 的临时地址写入。
-    if (add->ne[1] >= 128 && ggml_can_fuse_subgraph(graph, i,
+    if (add->ne[1] >= 64 && ggml_can_fuse_subgraph(graph, i,
             { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT,
               GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i, i + 6 })) {
         auto * gate = nodes[3];
@@ -2132,7 +2132,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return skip;
         }
     }
-    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 9216 && node->ne[1] >= 128 && i + 2 < cgraph->n_nodes &&
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 9216 && node->ne[1] >= 64 && i + 2 < cgraph->n_nodes &&
             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
         const int out = i + 2;
         auto * glu = cgraph->nodes[out];
@@ -2151,7 +2151,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             }
         }
     }
-    if (node->op == GGML_OP_GLU && node->ne[1] >= 128 && i + 1 < cgraph->n_nodes &&
+    if (node->op == GGML_OP_GLU && node->ne[1] >= 64 && i + 1 < cgraph->n_nodes &&
             cgraph->nodes[i + 1]->src[1] == node &&
             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 })) {
         const int out = i + 1;
