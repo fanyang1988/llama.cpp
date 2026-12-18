@@ -920,19 +920,33 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
-#pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
+        const auto accumulate = [&](int i0, int j0) {
+            const int i = i0 + threadIdx.x;
             const int j = j0 + threadIdx.y;
-
+            const uint8_t * sc = (const uint8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k0/32] + 2*(k01/16);
+            sum[j0/nwarps*I/warp_size + i0/warp_size] += vec_dot_q4_K_q8_1_impl_mmq(
+                &x_qs[i*(MMQ_TILE_NE_K + 1) + k0/2], &y_qs[j*MMQ_TILE_Y_K + k01], sc, sc+8,
+                x_dm[i], &y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+        };
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        // 同一行的权重、尺度和最小值供多列复用，点积内的累加顺序保持不变。
+        if constexpr (!fallback && I == 64 && J >= 96) {
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += warp_size) {
-                const int i = i0 + threadIdx.x;
-
-                const uint8_t * sc = (const uint8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k0/32] + 2*(k01/16);
-
-                sum[j0/nwarps*I/warp_size + i0/warp_size] += vec_dot_q4_K_q8_1_impl_mmq(
-                    &x_qs[i*(MMQ_TILE_NE_K + 1) + k0/2], &y_qs[j*MMQ_TILE_Y_K + k01], sc, sc+8,
-                    x_dm[i], &y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    accumulate(i0, j0);
+                }
+            }
+        } else
+#endif
+        {
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += nwarps) {
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    accumulate(i0, j0);
+                }
             }
         }
     }

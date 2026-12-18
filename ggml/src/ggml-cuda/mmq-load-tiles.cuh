@@ -775,13 +775,26 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             x_qs[row * (MMQ_TILE_NE_K + 1) + lane] = get_int_b4(up[row * stride].qs, lane);
             x_qs[(row + 32) * (MMQ_TILE_NE_K + 1) + lane] = get_int_b4(gate[row * stride].qs, lane);
         }
-        if (threadIdx.y < 2) {
-            const int row = threadIdx.y * 32 + lane;
-            x_dm[row] = (threadIdx.y ? gate : up)[lane * stride].dm;
+        if constexpr (J >= 96) {
+            // 每行由一个线程读取块尺度和三组打包数据，展开四组共享比例与最小值。
+            if (threadIdx.y < 2) {
+                const int row = threadIdx.y * 32 + lane;
+                const auto * w = (threadIdx.y ? gate : up) + lane * stride;
+                x_dm[row] = w->dm;
+#pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    x_sc[row * 4 + row / 8 + z] = unpack_scales_q45_K((const int *) w->scales, z);
+                }
+            }
+        } else {
+            if (threadIdx.y < 2) {
+                const int row = threadIdx.y * 32 + lane;
+                x_dm[row] = (threadIdx.y ? gate : up)[lane * stride].dm;
+            }
+            const int row = threadIdx.y * 8 + lane / 4, ksc = lane % 4;
+            const auto * w = (row < 32 ? up : gate) + (row % 32) * stride;
+            x_sc[row * (MMQ_TILE_NE_K / 8) + row / 8 + ksc] = unpack_scales_q45_K((const int *) w->scales, ksc);
         }
-        const int row = threadIdx.y * 8 + lane / 4, ksc = lane % 4;
-        const auto * w = (row < 32 ? up : gate) + (row % 32) * stride;
-        x_sc[row * (MMQ_TILE_NE_K / 8) + row / 8 + ksc] = unpack_scales_q45_K((const int *) w->scales, ksc);
         return;
     }
 #endif
@@ -848,6 +861,14 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 #else
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*warp_size) {
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        // 后六个 warp 与前两个 warp 映射到相同的 64 行，无须重复写入。
+        if constexpr (!fallback && I == 64 && warp_size == 32 && J >= 96) {
+            if (threadIdx.y >= 2) {
+                continue;
+            }
+        }
+#endif
         int i = (i0 + threadIdx.y*warp_size + threadIdx.x) % I;
 
         if (fallback) {
@@ -1057,6 +1078,14 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*warp_size) {
+#if defined(NVL_PASCAL_H2O) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        // 后六个 warp 与前两个 warp 映射到相同的 64 行，无须重复写入。
+        if constexpr (!fallback && I == 64 && warp_size == 32 && J == 96) {
+            if (threadIdx.y >= 2) {
+                continue;
+            }
+        }
+#endif
         int i = (i0 + threadIdx.y*warp_size + threadIdx.x) % I;
 
         if (fallback) {
