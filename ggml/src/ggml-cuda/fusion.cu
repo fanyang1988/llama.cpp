@@ -1549,6 +1549,8 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     return n - 1;
 }
 
+static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int conv_index = -1);
+
 // conv state of a recurrent layer without rollback (build_conv_state):
 // CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -1648,6 +1650,14 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     args.store_ss = store->nb[1]/sizeof(float);
     args.n_dst    = n_conv;
 
+#ifdef NVL_PASCAL_H2O
+    if (long_block && i + 9 < cgraph->n_nodes && cgraph->nodes[i + 9]->op == GGML_OP_RMS_NORM) {
+        // 同一入口完成两侧匹配。检查未通过时尚未写入任何历史或中间值。
+        if (int skip = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i + 9, i)) {
+            return 9 + skip;
+        }
+    }
+#endif
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     return n - 1;
 }
@@ -1780,7 +1790,7 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
 // gated delta net with its inputs (single gate):
 // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
 // GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
-static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int conv_index) {
     static constexpr ggml_op ops[] = {
         GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
         GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_GATED_DELTA_NET,
@@ -1909,6 +1919,45 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     pro.dt       = (const float *) dt->data;
     pro.a        = (const float *) a->data;
 
+#ifdef NVL_PASCAL_H2O
+    if (conv_index >= 0) {
+        auto ** cv = cgraph->nodes + conv_index;
+        const auto * silu = cv[5];
+        const auto * store = cv[2];
+        if (n_seqs != 1 || H != 32 || n_tokens <= 32 || n_tokens > 512 || gdn->src[6] ||
+            ggml_get_op_params_i32(gdn, 0) != 1 || q->ne[1] != 16 || q->ne[2] != n_tokens ||
+            q->ne[3] != 1 || !ggml_are_same_shape(q, k) || silu->ne[1] != n_tokens ||
+            !ggml_node_has_n_uses(cgraph, conv_index + 5, 3) ||
+            cv[6] != q || cv[7] != k || cv[8] != v || !ggml_cuda_is_aligned(silu, 16)) {
+            return 0;
+        }
+        // 覆盖原 SiLU 数据前，三份视图必须只供本次 GDN 使用。
+        for (int j = 0; j < 3; ++j) {
+            const auto * view = cv[6 + j];
+            if (view->op != GGML_OP_VIEW || view->src[0] != silu || view->view_src != silu ||
+                view->type != GGML_TYPE_F32 || view->nb[0] != sizeof(float) || view->nb[1] != 128*sizeof(float) ||
+                view->nb[2] != 8192*sizeof(float) || view->view_offs != size_t(j)*2048*sizeof(float) ||
+                ggml_node_get_use_count(cgraph, conv_index + 6 + j) != 1 || (view->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                return 0;
+            }
+        }
+        // 不回放时，最后一个被融合的节点是循环状态写回。允许它原地更新
+        // 初始循环状态，但不能覆盖仍在使用的紧凑 QKV 或新的卷积历史。
+        const auto * state_out = nd[n - 1 + skip]->src[1];
+        const ggml_tensor * inputs[] = { alpha, beta, dt, a, gdn->src[5], gdn, state_out };
+        for (const auto * src : inputs) {
+            if (ggml_cuda_tensors_overlap(silu, src) || ggml_cuda_tensors_overlap(store, src)) {
+                return 0;
+            }
+        }
+        pro.conv_x = (const float *)cv[0]->src[1]->src[0]->data;
+        pro.conv_w = (const float *)cv[4]->src[1]->data;
+        pro.conv_history = (float *)store->data;
+        pro.packed_qkv = (float *)silu->data;
+    }
+#else
+    GGML_UNUSED(conv_index);
+#endif
     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, cache, pro);
     return n - 1 + skip;
 }
@@ -2753,6 +2802,32 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }
+#ifdef NVL_PASCAL_H2O
+    // 在分配前将独立的门控投影放到卷积之前，使卷积的三个视图紧邻 GDN 前处理。
+    // 不依赖 token 数，所有 ubatch 保持相同拓扑，保留原有分配依赖。
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc == 610) {
+        for (int i = 0; i + 22 < cgraph->n_nodes; ++i) {
+            auto ** nd = cgraph->nodes + i;
+            if (nd[0]->op != GGML_OP_CONCAT || nd[22]->op != GGML_OP_GATED_DELTA_NET) {
+                continue;
+            }
+            constexpr ggml_op ops[] = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY,
+                GGML_OP_SSM_CONV, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+                GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_RMS_NORM };
+            bool match = nd[0]->ne[1] == 8192 && nd[9]->ne[0] == 64 && nd[13]->src[0] == nd[6];
+            for (size_t j = 1; match && j < sizeof(ops)/sizeof(ops[0]); ++j) {
+                match = nd[j]->op == ops[j];
+            }
+            if (match && nd[3]->src[0] == nd[1] && nd[3]->src[1] == nd[2] &&
+                nd[4]->src[0] == nd[0] && nd[5]->src[0] == nd[4] && ggml_get_unary_op(nd[5]) == GGML_UNARY_OP_SILU &&
+                nd[6]->src[0] == nd[5] && nd[7]->src[0] == nd[5] && nd[8]->src[0] == nd[5] &&
+                nd[10]->src[0] == nd[9] && nd[11]->src[0] == nd[9] && nd[22]->src[2] == nd[8]) {
+                ggml_cuda_gather_nodes(cgraph, { i, i+1, i+2, i+3, i+4, i+5, i+6, i+7, i+8 },
+                                       i + 13, ggml_cuda_view_root(nd[2]));
+            }
+        }
+    }
+#endif
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
             continue;

@@ -8,6 +8,7 @@
 #include <cstdint>
 #ifdef NVL_PASCAL_H2O
 #include <atomic>
+#include "unary.cuh"
 #endif
 
 constexpr int gdn_cols_per_warp = 4;
@@ -119,6 +120,73 @@ static __global__ __launch_bounds__(128, 2) void nvl_gated_delta_net_x4(
 }
 
 // 计数器跨 CUDA 上下文共享，不参与内核间同步。
+// 单槽 H2O，输入按 token 连续。128 线程各算一个通道，连续处理四个 token。
+// 仅首块读取并更新三步卷积历史，后续块只读本轮投影。
+static __global__ void nvl_conv_prepare(
+        const float * __restrict__ x, const float * __restrict__ w, float * history,
+        float * __restrict__ qkv, float * gn, float * bn, int n, ggml_cuda_gated_delta_net_prologue p) {
+    constexpr int C = 8192;
+    const int h = blockIdx.x, tid = threadIdx.x, start = blockIdx.y*4;
+    if (h == 64) {
+        const int t = start + tid/32, head = tid%32;
+        if (t < n) {
+            const int64_t off = t*p.sb2 + head*p.sb1;
+            const float b = p.beta[off];
+            bn[t*32 + head] = 1.0f/(1.0f + expf(-b));
+            const float al = p.alpha[off] + p.dt[head];
+            gn[t*32 + head] = expf(((al > 20.0f) ? al : log1pf(expf(al))) * p.a[head]);
+        }
+        return;
+    }
+    const int ch = h*128 + tid;
+    const float4 wc = ((const float4 *)w)[ch];
+    float a = start ? x[(start-3)*C+ch] : history[3*ch];
+    float b = start ? x[(start-2)*C+ch] : history[3*ch+1];
+    float c = start ? x[(start-1)*C+ch] : history[3*ch+2];
+    __shared__ __align__(16) float buf[4][128];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = start+j;
+        if (t < n) {
+            float d = x[t*C+ch], sum = 0.0f;
+            sum += a*wc.x;
+            sum += b*wc.y;
+            sum += c*wc.z;
+            sum += d*wc.w;
+            float val = ggml_cuda_op_silu_single(sum + 0.0f);
+            if (h < 32) {
+                buf[j][tid] = val;
+            } else {
+                qkv[(n+t)*4096 + ch-4096] = val;
+            }
+            a = b;
+            b = c;
+            c = d;
+        }
+    }
+    if (start == 0) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            history[3*ch+j] = x[(n-3+j)*C+ch];
+        }
+    }
+    if (h >= 32) {
+        return;
+    }
+    __syncthreads();
+    const int warp = tid/32, lane = tid%32, t = start+warp;
+    if (t < n) {
+        const float * row = buf[warp];
+        const float scale = gdn_rms_norm_scale(row, lane, p.eps);
+        const int base = ((h/16*n+t)*16+h%16)*128;
+        const int r = (lane/8)*32+lane%8;
+        const auto norm = [&](int k) { return (scale*row[r+8*k])*p.qk_scale; };
+        ((float4 *)(qkv+base))[lane] = make_float4(norm(0),norm(1),norm(2),norm(3));
+    }
+}
+
+static std::atomic<unsigned long long> nvl_conv_prep_calls{0};
+
 static std::atomic<unsigned long long> nvl_gdn_x4_calls{0};
 static std::atomic<unsigned long long> nvl_gdn_prepared_calls{0};
 static std::atomic<unsigned long long> nvl_gdn_prepared_tokens{0};
@@ -187,6 +255,7 @@ static __global__ void nvl_gdn_prepare_once(bool pre_exp, const float *   q,
 }
 
 __attribute__((destructor)) static void nvl_gdn_prep_report() {
+    fprintf(stderr, "NVL_CONV_PREP calls=%llu\n", nvl_conv_prep_calls.load());
     const auto calls = nvl_gdn_prepared_calls.load(std::memory_order_relaxed);
     const auto tokens = nvl_gdn_prepared_tokens.load(std::memory_order_relaxed);
     const auto x4 = nvl_gdn_x4_calls.load(std::memory_order_relaxed);
@@ -746,6 +815,23 @@ static void ggml_cuda_op_gated_delta_net_impl(
 #ifdef NVL_PASCAL_H2O
         if (ggml_cuda_info().devices[ctx.device].cc == 610 && !src_pend && !keep_rs && S_v == 128 && n_seqs == 1 && neq3 == 1 &&
             n_tokens >= 32) {
+            if (pro->packed_qkv) {
+                GGML_ASSERT(H == 32 && neqk1 == 16 && n_tokens <= 512 && sv1 == 128 && sv2 == 8192);
+                ggml_cuda_pool_alloc<float> gn(ctx.pool(), H*n_tokens), bn(ctx.pool(), H*n_tokens);
+                float * tmp = pro->packed_qkv;
+                nvl_conv_prepare<<<dim3(65, (n_tokens+3)/4), 128, 0, stream>>>(
+                    pro->conv_x, pro->conv_w, pro->conv_history, tmp, gn.get(), bn.get(), n_tokens, *pro);
+                CUDA_CHECK(cudaGetLastError());
+                nvl_gated_delta_net_x4<<<dim3(32, 1, 2), dim3(32, 4), 0, stream>>>(
+                    tmp, tmp+2048*n_tokens, tmp+4096*n_tokens, gn.get(), bn.get(), s_d, dst_d,
+                    state_d, n_tokens, 128, 4096, scale);
+                CUDA_CHECK(cudaGetLastError());
+                nvl_conv_prep_calls.fetch_add(1, std::memory_order_relaxed);
+                nvl_gdn_prepared_calls.fetch_add(1, std::memory_order_relaxed);
+                nvl_gdn_prepared_tokens.fetch_add(n_tokens, std::memory_order_relaxed);
+                nvl_gdn_x4_calls.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             ggml_cuda_pool_alloc<float> qn(ctx.pool(), 128 * neqk1 * n_tokens), kn(ctx.pool(), 128 * neqk1 * n_tokens),
                 gn(ctx.pool(), H * n_tokens), bn(ctx.pool(), H * n_tokens);
             const bool x4 = H == 32 && neqk1 == 16 && n_tokens <= 512 && sv1 == 128 && (sv2 == 4096 || sv2 == 8192);

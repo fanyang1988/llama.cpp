@@ -31,6 +31,12 @@ struct ggml_cuda_gated_delta_net_prologue {
     const float * alpha;
     const float * dt;            // [H]
     const float * a;             // [H]
+#ifdef NVL_PASCAL_H2O
+    const float * conv_x = nullptr;
+    const float * conv_w = nullptr;
+    float * conv_history = nullptr;
+    float * packed_qkv = nullptr;
+#endif
 };
 
 // whether dst with these fused stores runs the kernel that takes the tokens one by one, the only one with a prologue
