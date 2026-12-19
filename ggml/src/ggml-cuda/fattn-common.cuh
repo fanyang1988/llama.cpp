@@ -1049,7 +1049,21 @@ void launch_fattn(
 
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
-        const int blocks_per_wave = nsm * max_blocks_per_sm;
+        int split_sms = nsm;
+#ifdef NVL_PASCAL_H2O
+        // 只对齐 P4 与 P104 的分片归约次序。真实占用率和物理调度不变。
+        // 同时覆盖预热量化校准与推理，跳过向量内核和非 H2O 布局。
+        if constexpr (DV == 256 && std::is_same_v<T_K_stride, half2> && std::is_same_v<T_V_stride, half2>) {
+            if (cc == 610 && nsm == 20 && Q->ne[0] == 256 && Q->ne[1] <= 512 && Q->ne[2] == 16 &&
+                    K->ne[2] == 4 && V->ne[2] == 4 && n_kv_cols <= 16384 &&
+                    Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 &&
+                    K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+                    !use_sparse && !kv_rows && !sinks && !bias_indexed && mask && mask->ne[2] == 1 && mask->ne[3] == 1) {
+                split_sms = 15;
+            }
+        }
+#endif
+        const int blocks_per_wave = split_sms * max_blocks_per_sm;
         // 物理网格可以压缩尾块，KV 分片仍由原查询布局确定，保持归约次序。
         const int split_tiles = split_rows == ncols1 ? ntiles_dst
             : ((Q->ne[1] + split_rows - 1) / split_rows) * Q->ne[2] * Q->ne[3];
