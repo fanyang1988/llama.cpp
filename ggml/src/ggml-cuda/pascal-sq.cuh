@@ -968,14 +968,15 @@ static constexpr int nvl_pair_threads = 768;
 
 // 每块处理 128 个 token。满块用 256 线程覆盖 64 个通道，尾块保留 128 通道。
 // gate、up 各有独立的平滑权重和 A8 输入，只将逐点乘积交给下投影的整行量化。
-template<bool full, bool short_tile = false>
-static __global__ __launch_bounds__(full ? 256 : 512, full ? 2 : 1) void nvl_ffn512(
+// 通道数参与模板实例化，发布检查可区分新旧满块内核。
+template<bool full, bool short_tile = false, int C = full ? 64 : 128>
+static __global__ __launch_bounds__(4*C, 128/C) void nvl_ffn512(
         const int8_t * __restrict__ gate, const int8_t * __restrict__ up,
         const int8_t * __restrict__ inputs,
         const float * __restrict__ gd, const float * __restrict__ ud,
         const float * __restrict__ scales, float4 * __restrict__ out, int cols, int ld) {
     constexpr int K = 2560, M = 9216;
-    constexpr int C = full ? 64 : 128;
+    static_assert(C == (full ? 64 : 128));
     __shared__ __align__(16) int sw[2][8][2*C + 4], sx[2][8][260];
     const int t = threadIdx.x, lane = t % (2*C), side = t / (2*C);
     // 最后一个非满块向前覆盖，保持主循环完全向量化，只写未覆盖的列。
