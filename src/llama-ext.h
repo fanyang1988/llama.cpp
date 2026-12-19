@@ -39,6 +39,9 @@ LLAMA_API bool llama_recurrent_snapshot_save(llama_context * ctx, llama_seq_id s
 LLAMA_API bool llama_recurrent_snapshot_restore(llama_context * ctx, llama_seq_id seq,
                                                  const llama_device_snapshot & state);
 LLAMA_API size_t llama_device_snapshot_bytes(const llama_device_snapshot & state);
+// 与 KV 保存使用同一计量方式，不含循环状态。
+LLAMA_API size_t llama_decision_kv_size(llama_context * ctx, llama_seq_id seq);
+// dst 为空时只尝试设备快照，不分配或回写主机 KV。
 LLAMA_API bool llama_decision_kv_save(llama_context * ctx, llama_seq_id seq, std::shared_ptr<llama_device_snapshot> & kv,
                                      size_t budget, uint8_t * dst, size_t capacity, size_t & host_bytes);
 LLAMA_API bool llama_decision_kv_restore(llama_context * ctx, llama_seq_id seq, const llama_device_snapshot * kv,

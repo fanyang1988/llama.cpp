@@ -4081,6 +4081,16 @@ size_t llama_device_snapshot_bytes(const llama_device_snapshot & state) {
     return bytes;
 }
 
+size_t llama_decision_kv_size(llama_context * ctx, llama_seq_id seq) {
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!mem) {
+        return 0;
+    }
+    llama_io_write_dummy size(false);
+    mem->get_mem_attn()->state_write(size, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
+    return size.n_bytes();
+}
+
 // 调用方已同步并校验混合状态。大块 KV 留一份可独立恢复的主机副本。
 bool llama_decision_kv_save(llama_context * ctx, llama_seq_id seq, std::shared_ptr<llama_device_snapshot> & kv,
                             size_t budget, uint8_t * dst, size_t capacity, size_t & host_bytes) {
@@ -4090,21 +4100,23 @@ bool llama_decision_kv_save(llama_context * ctx, llama_seq_id seq, std::shared_p
     }
     auto * attn = mem->get_mem_attn();
     host_bytes = 0;
-    llama_io_write_dummy size(false);
-    attn->state_write(size, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
-    if (size.n_bytes() == 0 || size.n_bytes() > capacity) {
+    const size_t bytes = llama_decision_kv_size(ctx, seq);
+    if (bytes == 0 || (dst && bytes > capacity)) {
         return false;
     }
-    if (size.n_bytes() <= budget &&
+    if (bytes <= budget &&
             save_device_part(attn, seq, LLAMA_STATE_SEQ_FLAGS_NONE, kv) &&
             llama_device_snapshot_bytes(*kv) <= budget) {
         return true;
     }
     kv.reset();
+    if (!dst) {
+        return false;
+    }
     llama_io_write_host out(dst, capacity);
     attn->state_write(out, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
     host_bytes = out.n_bytes();
-    return host_bytes == size.n_bytes();
+    return host_bytes == bytes;
 }
 
 bool llama_decision_kv_restore(llama_context * ctx, llama_seq_id seq, const llama_device_snapshot * kv,

@@ -104,6 +104,13 @@ struct server_decision_cache {
         return usable > reserve ? std::min(kv_remaining(limit), usable - reserve) : 0;
     }
 
+    // 即使清空模板也不能突破 KV 池上限，仍需回退主机时保留模板。
+    bool templates_can_fit_kv(size_t total, size_t available, size_t recycled, size_t reclaimable, size_t need) const {
+        return available > 0 && available <= total &&
+               need > kv_available_single(total, available, recycled) &&
+               need <= kv_available_single(total, available + std::min(reclaimable, total - available), recycled);
+    }
+
     // 正文相同还需确认上次的计算块末相同，才可沿用活跃序列上的 KV。
     static int32_t live_prefix(const cuts & previous, const cuts & current, int32_t common) {
         int32_t limit = 0;
@@ -176,6 +183,41 @@ struct server_decision_cache {
         }
         const int32_t limit = std::min({n - 1, max_tokens, shared > 0 ? shared : max_tokens});
         return limit >= target + 512 ? target + (limit - target) / 512 * 512 : 0;
+    }
+
+    // 只缓存短单问原本就要生成的主检查点，保留末尾读出。短模板不进入长头 LRU。
+    static int32_t template_target(int32_t target, int32_t n, int32_t kept, const cuts & ends) {
+        if (target >= n || n >= min_single_tokens || ends.empty()) {
+            return 0;
+        }
+        if (target == 40 && kept == 0 && ends[0] == 40) {
+            return 40;
+        }
+        // 只复用实际恢复过 40 再补 8 的路径。直接算 48 的状态不可互换。
+        if (target == 48 && kept == 40 && ends.size() >= 2 && ends[0] == 40 && ends[1] == 48) {
+            return 48;
+        }
+        return 0;
+    }
+
+    struct template_entry {
+        llama_tokens tokens;
+        std::shared_ptr<llama_device_snapshot> recurrent;
+        std::shared_ptr<llama_device_snapshot> kv;
+        int64_t prefix_us = -1;
+
+        bool matches(const llama_tokens & input, int32_t n) const {
+            return kv && recurrent && n > 0 && tokens.size() == size_t(n) && tokens.size() < input.size() &&
+                   std::equal(tokens.begin(), tokens.end(), input.begin());
+        }
+    };
+
+    template_entry short40;
+    template_entry short48;
+
+    template_entry & template_at(int32_t n) {
+        GGML_ASSERT(n == 40 || n == 48);
+        return n == 40 ? short40 : short48;
     }
 
     // 长前缀按 LRU 替换。短前缀只能占用空位或另一个短前缀的位置。

@@ -367,6 +367,94 @@ struct server_slot {
     int64_t branch_prefix_us = -1;
     server_decision_cache::cuts decision_ends;
 
+    int32_t short_target = 0;
+    bool template_hit = false;
+
+    void clear_templates() {
+        short_target = 0;
+        template_hit = false;
+        decision_cache.short40 = {};
+        decision_cache.short48 = {};
+    }
+
+    // 主检查点的 GDN 状态只读共享。设备池重用旧位置前会先检查 unique()。
+    void save_template(const std::shared_ptr<llama_device_snapshot> & state, int64_t prefix_us) {
+        const int32_t n = short_target;
+        auto & h = decision_cache.template_at(n);
+        if (!state || prefix_us <= 0 || h.matches(task->tokens.get_tokens(), n)) {
+            return;
+        }
+        common_time_meas timer(cache_meter.overhead_us);
+        constexpr size_t mib = 1024 * 1024;
+        constexpr size_t budget = 2 * mib;
+        const size_t recurrent_bytes = llama_device_snapshot_bytes(*state);
+        auto * dev = llama_model_get_device(llama_get_model(ctx_tgt), 0);
+        size_t free = 0, total = 0;
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            ggml_backend_dev_memory(dev, &free, &total);
+        }
+        // 为下次主检查点和运行余量留空间。显存不足不把短模板转到主机。
+        if (!recurrent_bytes || free > total || free < 128 * mib + recurrent_bytes + budget) {
+            SLT_INF(*this, "PASCAL_TEMPLATE_SKIP tokens=%d free=%zu\n", n, free);
+            return;
+        }
+        try {
+            server_decision_cache::template_entry tmp;
+            size_t host_bytes = 0;
+            if (llama_decision_head_valid(ctx_tgt, id, n) &&
+                    llama_decision_kv_save(ctx_tgt, id, tmp.kv, budget, nullptr, 0, host_bytes)) {
+                const auto & input = task->tokens.get_tokens();
+                tmp.tokens.assign(input.begin(), input.begin() + n);
+                tmp.prefix_us = prefix_us;
+                tmp.recurrent = state;
+                h = std::move(tmp);
+                SLT_INF(*this, "PASCAL_TEMPLATE_SAVE tokens=%d gpu_bytes=%zu us=%" PRId64 "\n",
+                        n, recurrent_bytes + llama_device_snapshot_bytes(*h.kv), ggml_time_us() - timer.t_start_us);
+                return;
+            }
+        } catch (const std::bad_alloc &) {
+            // 可选快照失败不影响原主检查点。
+        }
+        SLT_WRN(*this, "PASCAL_TEMPLATE_SKIP tokens=%d reason=snapshot\n", n);
+    }
+
+    int32_t restore_template() {
+        const int32_t n = short_target, kept = prompt.n_tokens();
+        const auto & input = task->tokens.get_tokens();
+        const auto & h = decision_cache.template_at(n);
+        if (server_decision_cache::template_target(n, task->n_tokens(), kept, decision_ends) != n ||
+                !h.matches(input, n)) {
+            SLT_INF(*this, "PASCAL_TEMPLATE_MISS tokens=%d kept=%d\n", n, kept);
+            return 0;
+        }
+        common_time_meas timer(cache_meter.overhead_us);
+        try {
+            if (llama_decision_kv_restore(ctx_tgt, id, h.kv.get(), nullptr, 0) &&
+                    llama_recurrent_snapshot_restore(ctx_tgt, id, *h.recurrent) &&
+                    llama_decision_head_valid(ctx_tgt, id, n)) {
+                for (int32_t i = kept; i < n; ++i) {
+                    prompt.tokens.push_back(input[i]);
+                }
+                cache_meter.restored(n, h.prefix_us, kept);
+                template_hit = true;
+                SLT_INF(*this, "PASCAL_TEMPLATE_HIT tokens=%d extra=%d us=%" PRId64 "\n",
+                        n, n - kept, ggml_time_us() - timer.t_start_us);
+                return n - kept;
+            }
+        } catch (const std::bad_alloc &) {
+            // 可能只恢复了部分混合状态，整题按原块末重放。
+        }
+        auto ends = std::move(decision_ends);
+        // 活跃 KV 已不可信，保留与当前序列无关的完整长头。
+        auto independent = std::move(decision_cache.heads);
+        independent.remove_if([](const server_decision_cache::head & h) { return h.live_only; });
+        prompt_clear();
+        decision_cache.heads = std::move(independent);
+        decision_ends = std::move(ends);
+        SLT_WRN(*this, "PASCAL_TEMPLATE_RESTORE_FAILED tokens=%d\n", n);
+        return -1;
+    }
+
     // 组内额外持有至多一份循环状态。注意力 KV 只沿用仍在原位的连续前缀。
     std::shared_ptr<llama_device_snapshot> branch_state;
     int32_t branch_pos = 0;
@@ -424,6 +512,26 @@ struct server_slot {
                                 size_t available = 0, total = 0;
                                 ggml_backend_dev_memory(dev, &available, &total);
                                 budget = decision_cache.kv_available_single(total, available, recycled);
+                                // 只在显存受限且短模板让位可避免主机回写时释放。主检查点仍引用的 GDN 不可回收。
+                                if ((decision_cache.short40.kv || decision_cache.short48.kv) &&
+                                        budget < decision_cache.kv_available_single(total, total, recycled)) {
+                                    size_t reclaimable = 0;
+                                    for (const auto * entry : { &decision_cache.short40, &decision_cache.short48 }) {
+                                        if (entry->kv && entry->kv.unique()) {
+                                            reclaimable += llama_device_snapshot_bytes(*entry->kv);
+                                        }
+                                        if (entry->recurrent && entry->recurrent.unique()) {
+                                            reclaimable += llama_device_snapshot_bytes(*entry->recurrent);
+                                        }
+                                    }
+                                    if (decision_cache.templates_can_fit_kv(total, available, recycled, reclaimable,
+                                                                             llama_decision_kv_size(ctx_tgt, id))) {
+                                        clear_templates();
+                                        ggml_backend_dev_memory(dev, &available, &total);
+                                        budget = decision_cache.kv_available_single(total, available, recycled);
+                                        SLT_INF(*this, "PASCAL_TEMPLATE_DROP reason=long_head tokens=%d\n", n);
+                                    }
+                                }
                             }
                         }
                         if (llama_decision_kv_save(ctx_tgt, id, h.kv, budget, h.data.data(), h.data.size(), h.host_bytes)) {
@@ -544,16 +652,26 @@ struct server_slot {
             device_pool.emplace_back();
             it = device_pool.end() - 1;
         }
-        // 旧主检查点已失效，但短分叉仍可能引用其只读缓冲区。
-        if (it->state && !it->state.unique()) {
-            it->state.reset();
-        }
-        int64_t ready_us;
-        const bool saved = llama_recurrent_snapshot_save(ctx_tgt, id, it->state, &ready_us);
-        cache_meter.overhead_us += ggml_time_us() - ready_us;
-        it->prefix_us = cache_meter.checkpoint(ready_us);
-        if (!saved) {
-            return false;
+        const bool at_template = short_target > 0 && checkpoint->n_tokens == short_target;
+        if (at_template && template_hit) {
+            const auto & h = decision_cache.template_at(short_target);
+            it->state = h.recurrent;
+            it->prefix_us = h.prefix_us;
+        } else {
+            // 旧主检查点已失效，但短分叉仍可能引用其只读缓冲区。
+            if (it->state && !it->state.unique()) {
+                it->state.reset();
+            }
+            int64_t ready_us;
+            const bool saved = llama_recurrent_snapshot_save(ctx_tgt, id, it->state, &ready_us);
+            cache_meter.overhead_us += ggml_time_us() - ready_us;
+            it->prefix_us = cache_meter.checkpoint(ready_us);
+            if (!saved) {
+                return false;
+            }
+            if (at_template && cache_meter.covered < short_target) {
+                save_template(it->state, it->prefix_us);
+            }
         }
         it->checkpoint = checkpoint;
         it->ends.assign(decision_ends.begin(), std::upper_bound(decision_ends.begin(), decision_ends.end(), checkpoint->n_tokens));
@@ -651,6 +769,7 @@ struct server_slot {
         prompt.clear();
 #ifdef NVL_PASCAL_H2O
         decision_cache.heads.clear();
+        clear_templates();
         cache_meter.discard_prefix();
         clear_branch();
         decision_group = -1;
@@ -2149,6 +2268,9 @@ private:
 
         const auto lora = get_task_lora(task);
 
+#ifdef NVL_PASCAL_H2O
+        slot.clear_templates();
+#endif
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
@@ -2229,6 +2351,9 @@ private:
             if (lora_should_clear_cache(slot.prompt.lora, task_loras)) {
                 SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.prompt.lora.size(), task_loras.size());
                 slot.prompt.clear();
+#ifdef NVL_PASCAL_H2O
+                slot.clear_templates();
+#endif
             } else {
                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
@@ -3650,6 +3775,7 @@ private:
                         slot->prompt.clear();
 #ifdef NVL_PASCAL_H2O
                         slot->decision_cache.heads.clear();
+                        slot->clear_templates();
                         slot->clear_branch();
 #endif
                         slot->prompt.tokens = std::move(restored);
@@ -4163,6 +4289,9 @@ private:
                     new_tokens.resize(slot.prompt.tokens.size() - n_discard);
 
                     slot.prompt.clear();
+#ifdef NVL_PASCAL_H2O
+                    slot.clear_templates();
+#endif
                     slot.prompt.tokens.insert(new_tokens);
                 }
 
@@ -4365,6 +4494,8 @@ private:
                         previous_ends.swap(slot.decision_ends);
                         slot.cache_meter = {};
                         slot.decision_target = 0;
+                        slot.short_target = 0;
+                        slot.template_hit = false;
                         // 首个完整块用于 SQ 校准，不能跨请求复用该次预填充的状态。
                         slot.decision_lookup = slot.decision_seen_full_block && slot.task->type == SERVER_TASK_TYPE_DECISION &&
                             params_base.n_ctx_checkpoints > 0 && slot.task->params.cache_prompt &&
@@ -4382,6 +4513,7 @@ private:
                         slot.decision_group = group;
                         if (!slot.decision_lookup) {
                             slot.decision_cache.heads.clear();
+                            slot.clear_templates();
                         }
 #endif
 
@@ -4713,6 +4845,14 @@ private:
                                 SLT_INF(slot, "PASCAL_GROUP id=%d shared=%d target=%d kept=%d\n",
                                         slot.decision_group, slot.task->decision.prefix_end, slot.decision_target, n_past);
                             }
+                            if (slot.decision_group < 0 && slot.task->decision.prefix_end == 0 &&
+                                    params_base.n_parallel == 1 && params_base.n_ctx_checkpoints == 1 &&
+                                    slot.n_ctx <= 16384 && !params_base.no_kv_offload &&
+                                    (params_base.n_gpu_layers <= -2 || params_base.n_gpu_layers >= llama_model_n_layer(llama_get_model(ctx_tgt))) &&
+                                    llama_model_n_devices(llama_get_model(ctx_tgt)) == 1) {
+                                slot.short_target = server_decision_cache::template_target(
+                                    slot.decision_target, slot.task->n_tokens(), n_past, slot.decision_ends);
+                            }
                             slot.decision_pin = n_past == 0 && server_decision_cache::pin_short(
                                 slot.decision_target, slot.task->n_tokens(), slot.task->decision.prefix_end, previous_checkpoint);
                             const int32_t live = server_decision_cache::live_prefix(previous_ends, slot.decision_ends, live_common);
@@ -4844,6 +4984,16 @@ private:
                             create_checkpoint(slot, 0, llama_memory_seq_pos_min(mem, slot.id), llama_memory_seq_pos_max(mem, slot.id));
                         }
                     };
+                    if (slot.short_target && slot.prompt.n_tokens() < slot.short_target && needs_checkpoint()) {
+                        const int32_t extra = slot.restore_template();
+                        if (extra < 0) {
+                            metrics.n_prompt_cached -= slot.stats.n_prompt_cached;
+                            slot.stats.n_prompt_cached = 0;
+                        } else if (extra > 0) {
+                            slot.stats.n_prompt_cached += extra;
+                            metrics.add_prompt_cached(extra);
+                        }
+                    }
                     save_target();
                     if (slot.decision_lookup) {
                         const int32_t extra = slot.restore_head();
@@ -5241,6 +5391,7 @@ private:
                 // 缩小批次重试可能改变块边界，本题不再发布或恢复预定的完整状态。
                 auto & slot = slots.front();
                 slot.decision_lookup = false;
+                slot.clear_templates();
                 slot.decision_pin = false;
                 slot.decision_capture = 0;
                 slot.clear_branch();

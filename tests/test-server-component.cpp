@@ -534,6 +534,28 @@ static void test_decision_cache(testing & t) {
                     }));
         }
     }
+    t.assert_equal("template at first natural cut", 40, cache::template_target(40, 180, 0, {40, 180}));
+    t.assert_equal("no readout token", 0, cache::template_target(40, 40, 0, {40}));
+    t.assert_equal("skip existing live hit", 0, cache::template_target(40, 180, 40, {40, 180}));
+    t.assert_equal("never split first block", 0, cache::template_target(40, 180, 0, {32, 40, 180}));
+    t.assert_equal("long request uses long heads", 0, cache::template_target(40, 1024, 0, {40, 552, 1024}));
+    t.assert_equal("no template inside wider target", 0, cache::template_target(80, 180, 0, {80, 180}));
+    t.assert_equal("independent 48 is not 40+8", 0, cache::template_target(48, 180, 0, {48, 180}));
+    t.assert_equal("only bridge from 40", 48, cache::template_target(48, 200, 40, {40, 48, 200}));
+    t.assert_equal("no direct 48 on cold input", 0, cache::template_target(48, 200, 0, {40, 48, 200}));
+    t.assert_equal("no hidden leading cut", 0, cache::template_target(48, 200, 40, {8, 40, 48, 200}));
+    t.assert_equal("never restore terminal token", 0, cache::template_target(48, 48, 40, {40, 48}));
+    t.assert_equal("never restore past target", 0, cache::template_target(40, 48, 40, {40, 48}));
+    t.assert_equal("do not insert an 8-token step", 0, cache::template_target(56, 160, 40, {40, 56, 160}));
+    t.assert_equal("do not consume single-token threshold", 0, cache::template_target(48, 1024, 40, {40, 48, 560, 1024}));
+    {
+        cache directory;
+        directory.template_at(40).tokens.assign(40, 1);
+        directory.template_at(48).tokens.assign(48, 2);
+        t.assert_equal("template heads are independent", size_t(40), directory.template_at(40).tokens.size());
+        t.assert_true("no long slots used", directory.heads.empty());
+        t.assert_true("incomplete snapshot rejected", !directory.template_at(40).matches(llama_tokens(50, 1), 40));
+    }
     cache::meter meter;
     meter.begin(100);
     meter.begin(105);
@@ -646,6 +668,18 @@ static void test_decision_cache(testing & t) {
     t.assert_equal("low memory to host", size_t(0), bank.kv_available_single(p4, 64*mib, 64*mib));
     t.assert_equal("recycle at reserve", 64*mib, bank.kv_available_single(p4, 128*mib, 64*mib));
     t.assert_equal("recycle below reserve", 8*mib, bank.kv_available_single(p4, 72*mib, 64*mib));
+    t.assert_true("release templates only for a fitting long head",
+                  bank.templates_can_fit_kv(p4, 144*mib, 0, 52*mib, 64*mib));
+    t.assert_true("keep templates if long head already fits",
+                  !bank.templates_can_fit_kv(p4, 144*mib, 0, 52*mib, 16*mib));
+    t.assert_true("keep templates when pool cap still prevents GPU save",
+                  !bank.templates_can_fit_kv(p4, 220*mib, 0, 104*mib, 101*mib));
+    t.assert_true("shared recurrent state is not free memory",
+                  !bank.templates_can_fit_kv(p4, 144*mib, 0, 2*mib, 64*mib));
+    t.assert_true("recycled buffer already covers long head",
+                  !bank.templates_can_fit_kv(p4, 144*mib, 48*mib, 52*mib, 64*mib));
+    t.assert_true("unknown free memory must not drop templates",
+                  !bank.templates_can_fit_kv(p4, 0, 0, 104*mib, 16*mib));
     bank.heads.front().kv_bytes = 512*mib;
     t.assert_equal("full pool to host", size_t(0), bank.kv_available_single(full, 900*mib, 0));
     bank.heads.front().kv_bytes = 60*mib;
